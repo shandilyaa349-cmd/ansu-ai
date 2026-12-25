@@ -1,0 +1,689 @@
+package com.ansu.ai.voice
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import androidx.core.content.ContextCompat
+import com.ansu.ai.core.model.VoiceController
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.abs
+import kotlin.math.sin
+
+/**
+ * Manages real-time speech capture ([SpeechRecognizer]) and spoken replies ([TextToSpeech])
+ * with barge-in support, sentence chunking, smart auto-listen backoff, and audio level pulsing.
+ */
+class VoiceEngine(private val context: Context) : VoiceController {
+
+    private val appContext: Context = context.applicationContext
+    private val mainScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private val _isListening = MutableStateFlow(false)
+    override val isListening: StateFlow<Boolean> = _isListening.asStateFlow()
+
+    private val _isSpeaking = MutableStateFlow(false)
+    override val isSpeaking: StateFlow<Boolean> = _isSpeaking.asStateFlow()
+
+    private val _partialTranscript = MutableStateFlow("")
+    override val partialTranscript: StateFlow<String> = _partialTranscript.asStateFlow()
+
+    private val _voiceLevel = MutableStateFlow(0f)
+    override val voiceLevel: StateFlow<Float> = _voiceLevel.asStateFlow()
+
+    /** Alias matching UI/overlay consumers expecting amplitudeFlow (0f..1f). */
+    val amplitudeFlow: StateFlow<Float> = voiceLevel
+
+    @Volatile
+    private var autoListenEnabled: Boolean = false
+
+    @Volatile
+    private var defaultSpeechRate: Float = 1.0f
+
+    @Volatile
+    private var isReleased: Boolean = false
+
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var textToSpeech: TextToSpeech? = null
+    private var ttsReady: Boolean = false
+    private var ttsInitializing: Boolean = false
+
+    private var activeOnResult: ((String) -> Unit)? = null
+    private var activeOnError: ((String) -> Unit)? = null
+    private var userStoppedListening: Boolean = false
+    private var consecutiveErrors: Int = 0
+
+    private var retryJob: Job? = null
+    private var ttsPulseJob: Job? = null
+
+    private val pendingUtteranceCallbacks = ConcurrentHashMap<String, () -> Unit>()
+    private val activeUtteranceIds = ConcurrentHashMap.newKeySet<String>()
+    private val queuedBeforeTtsInit = ArrayDeque<PendingSpeech>()
+
+    private data class PendingSpeech(
+        val text: String,
+        val rate: Float,
+        val interrupt: Boolean,
+        val onDone: (() -> Unit)?
+    )
+
+    init {
+        initTts()
+    }
+
+    fun setAutoListen(enabled: Boolean) {
+        autoListenEnabled = enabled
+        if (!enabled) {
+            retryJob?.cancel()
+            retryJob = null
+        }
+    }
+
+    fun setSpeechRate(rate: Float) {
+        defaultSpeechRate = rate.coerceIn(0.5f, 2.0f)
+        mainScope.launch {
+            if (!isReleased && ttsReady) {
+                runCatching { textToSpeech?.setSpeechRate(defaultSpeechRate) }
+            }
+        }
+    }
+
+    fun isRecognitionSupported(): Boolean {
+        return runCatching { SpeechRecognizer.isRecognitionAvailable(appContext) }.getOrDefault(false)
+    }
+
+    override fun startListening(onResult: (String) -> Unit, onError: (String) -> Unit) {
+        mainScope.launch {
+            if (isReleased) return@launch
+
+            // Barge-in: immediately interrupt active TTS and cancel stale retries/sessions.
+            stopSpeakingInternal(resumeAutoListen = false)
+            retryJob?.cancel()
+            retryJob = null
+            userStoppedListening = false
+            activeOnResult = onResult
+            activeOnError = onError
+            consecutiveErrors = 0
+
+            beginRecognizerSession()
+        }
+    }
+
+    override fun stopListening() {
+        mainScope.launch {
+            userStoppedListening = true
+            retryJob?.cancel()
+            retryJob = null
+            teardownActiveSession()
+            _isListening.value = false
+            _voiceLevel.value = 0f
+            _partialTranscript.value = ""
+        }
+    }
+
+    override fun speak(text: String, rate: Float, onDone: (() -> Unit)?) {
+        speak(text = text, interrupt = true, rate = rate, onDone = onDone)
+    }
+
+    /**
+     * Speaks [text] split into sentence chunks for low first-audio latency.
+     * When [interrupt] is true, cancels queued speech before speaking.
+     */
+    fun speak(
+        text: String,
+        interrupt: Boolean,
+        rate: Float = defaultSpeechRate,
+        onDone: (() -> Unit)? = null
+    ) {
+        val cleaned = sanitizeForSpeech(text)
+        if (cleaned.isEmpty()) {
+            onDone?.invoke()
+            return
+        }
+        mainScope.launch {
+            if (isReleased) {
+                onDone?.invoke()
+                return@launch
+            }
+            val safeRate = rate.coerceIn(0.5f, 2.0f)
+            defaultSpeechRate = safeRate
+
+            // Stop active mic while speaking to avoid self-triggering recognition.
+            if (_isListening.value) {
+                teardownActiveSession()
+                _isListening.value = false
+            }
+            retryJob?.cancel()
+            retryJob = null
+
+            if (!ttsReady) {
+                if (interrupt) {
+                    queuedBeforeTtsInit.clear()
+                }
+                queuedBeforeTtsInit.addLast(PendingSpeech(cleaned, safeRate, interrupt, onDone))
+                if (!ttsInitializing) {
+                    initTts()
+                }
+                return@launch
+            }
+
+            enqueueChunkedSpeech(cleaned, safeRate, interrupt, onDone)
+        }
+    }
+
+    override fun stopSpeaking() {
+        mainScope.launch {
+            stopSpeakingInternal(resumeAutoListen = false)
+        }
+    }
+
+    override fun release() {
+        shutdown()
+    }
+
+    fun shutdown() {
+        if (isReleased) return
+        isReleased = true
+        mainScope.launch {
+            retryJob?.cancel()
+            retryJob = null
+            stopTtsPulse()
+            queuedBeforeTtsInit.clear()
+            pendingUtteranceCallbacks.clear()
+            activeUtteranceIds.clear()
+
+            destroyRecognizer()
+
+            runCatching {
+                textToSpeech?.stop()
+                textToSpeech?.shutdown()
+            }
+            textToSpeech = null
+            ttsReady = false
+
+            _isListening.value = false
+            _isSpeaking.value = false
+            _partialTranscript.value = ""
+            _voiceLevel.value = 0f
+            activeOnResult = null
+            activeOnError = null
+            mainScope.cancel()
+        }
+    }
+
+    private fun beginRecognizerSession() {
+        if (isReleased || userStoppedListening) return
+
+        if (!isRecognitionSupported()) {
+            _isListening.value = false
+            _voiceLevel.value = 0f
+            activeOnError?.invoke("Speech recognition is not available on this device.")
+            return
+        }
+
+        val hasAudioPermission = ContextCompat.checkSelfPermission(
+            appContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasAudioPermission) {
+            _isListening.value = false
+            _voiceLevel.value = 0f
+            activeOnError?.invoke("Microphone permission is required for voice commands.")
+            return
+        }
+
+        // Cancel any lingering session before starting fresh.
+        runCatching { speechRecognizer?.cancel() }
+
+        val recognizer = speechRecognizer ?: createRecognizer()
+        if (recognizer == null) {
+            _isListening.value = false
+            activeOnError?.invoke("Could not initialize speech recognizer.")
+            return
+        }
+
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
+            putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 1400L)
+            putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 1200L)
+        }
+
+        _partialTranscript.value = ""
+        _voiceLevel.value = 0.05f
+        _isListening.value = true
+
+        runCatching {
+            recognizer.startListening(intent)
+        }.onFailure { err ->
+            _isListening.value = false
+            _voiceLevel.value = 0f
+            destroyRecognizer()
+            handleRecognitionError(SpeechRecognizer.ERROR_CLIENT, err.message)
+        }
+    }
+
+    private fun createRecognizer(): SpeechRecognizer? {
+        return runCatching {
+            SpeechRecognizer.createSpeechRecognizer(appContext).also { sr ->
+                sr.setRecognitionListener(listener)
+                speechRecognizer = sr
+            }
+        }.getOrNull()
+    }
+
+    private fun teardownActiveSession() {
+        runCatching { speechRecognizer?.cancel() }
+    }
+
+    private fun destroyRecognizer() {
+        runCatching {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+        }
+        speechRecognizer = null
+    }
+
+    private val listener = object : RecognitionListener {
+        override fun onReadyForSpeech(params: Bundle?) {
+            if (isReleased) return
+            _isListening.value = true
+            _partialTranscript.value = ""
+        }
+
+        override fun onBeginningOfSpeech() {
+            if (isReleased) return
+            _isListening.value = true
+        }
+
+        override fun onRmsChanged(rmsdB: Float) {
+            if (isReleased || !_isListening.value) return
+            val normalized = ((rmsdB + 2f) / 12f).coerceIn(0f, 1f)
+            val prev = _voiceLevel.value
+            // Smooth exponential rise/decay so orb pulse feels organic.
+            val factor = if (normalized > prev) 0.55f else 0.25f
+            _voiceLevel.value = (prev + (normalized - prev) * factor).coerceIn(0f, 1f)
+        }
+
+        override fun onBufferReceived(buffer: ByteArray?) = Unit
+
+        override fun onEndOfSpeech() {
+            if (isReleased) return
+            _voiceLevel.value = 0f
+        }
+
+        override fun onError(error: Int) {
+            if (isReleased) return
+            _isListening.value = false
+            _voiceLevel.value = 0f
+            handleRecognitionError(error, null)
+        }
+
+        override fun onResults(results: Bundle?) {
+            if (isReleased) return
+            _isListening.value = false
+            _voiceLevel.value = 0f
+
+            val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+            val transcript = matches?.firstOrNull { it.isNotBlank() }?.trim().orEmpty()
+
+            if (transcript.isNotEmpty()) {
+                consecutiveErrors = 0
+                _partialTranscript.value = transcript
+                activeOnResult?.invoke(transcript)
+                // If auto-listen is on and TTS hasn't taken over, schedule next capture gently.
+                if (autoListenEnabled && !userStoppedListening && !_isSpeaking.value) {
+                    scheduleAutoListenRetry(delayMs = 900L)
+                }
+            } else {
+                handleRecognitionError(SpeechRecognizer.ERROR_NO_MATCH, null)
+            }
+        }
+
+        override fun onPartialResults(partialResults: Bundle?) {
+            if (isReleased) return
+            val partial = partialResults
+                ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                ?.firstOrNull { it.isNotBlank() }
+                ?.trim()
+                .orEmpty()
+            if (partial.isNotEmpty()) {
+                _partialTranscript.value = partial
+            }
+        }
+
+        override fun onEvent(eventType: Int, params: Bundle?) = Unit
+    }
+
+    private fun handleRecognitionError(errorCode: Int, detail: String?) {
+        if (userStoppedListening || isReleased) return
+
+        val isSoftTimeout = errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
+            errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+
+        val isTransientBusy = errorCode == SpeechRecognizer.ERROR_RECOGNIZER_BUSY ||
+            errorCode == SpeechRecognizer.ERROR_CLIENT
+
+        val isNetworkError = errorCode == SpeechRecognizer.ERROR_NETWORK ||
+            errorCode == SpeechRecognizer.ERROR_NETWORK_TIMEOUT ||
+            errorCode == SpeechRecognizer.ERROR_SERVER
+
+        val isFatal = errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+            errorCode == SpeechRecognizer.ERROR_AUDIO ||
+            errorCode == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+            errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+
+        if (isTransientBusy) {
+            destroyRecognizer()
+        }
+
+        val message = detail ?: errorMessageFor(errorCode)
+
+        if (!isSoftTimeout) {
+            activeOnError?.invoke(message)
+        } else if (!autoListenEnabled) {
+            activeOnError?.invoke(message)
+        }
+
+        if (!autoListenEnabled || isFatal || _isSpeaking.value) {
+            return
+        }
+
+        consecutiveErrors += 1
+        if (consecutiveErrors > MAX_AUTO_LISTEN_RETRIES) {
+            // Stop spinning after repeated silent timeouts or errors to save battery.
+            return
+        }
+
+        val baseDelay = when {
+            isSoftTimeout -> 850L
+            isTransientBusy -> 1400L
+            isNetworkError -> 2200L
+            else -> 1600L
+        }
+        val multiplier = 1L shl (consecutiveErrors - 1).coerceAtMost(3)
+        val backoffMs = (baseDelay * multiplier).coerceAtMost(MAX_BACKOFF_MS)
+        scheduleAutoListenRetry(backoffMs)
+    }
+
+    private fun scheduleAutoListenRetry(delayMs: Long) {
+        retryJob?.cancel()
+        retryJob = mainScope.launch {
+            delay(delayMs)
+            if (!isReleased && autoListenEnabled && !userStoppedListening && !_isSpeaking.value && !_isListening.value) {
+                beginRecognizerSession()
+            }
+        }
+    }
+
+    private fun initTts() {
+        if (isReleased || ttsInitializing) return
+        ttsInitializing = true
+        runCatching {
+            textToSpeech = TextToSpeech(appContext) { status ->
+                mainScope.launch {
+                    ttsInitializing = false
+                    if (isReleased) {
+                        runCatching { textToSpeech?.shutdown() }
+                        textToSpeech = null
+                        return@launch
+                    }
+                    if (status == TextToSpeech.SUCCESS) {
+                        val engine = textToSpeech
+                        if (engine != null) {
+                            configureTtsLanguage(engine)
+                            engine.setSpeechRate(defaultSpeechRate)
+                            engine.setOnUtteranceProgressListener(ttsListener)
+                            ttsReady = true
+                            flushPreInitQueue()
+                        }
+                    } else {
+                        ttsReady = false
+                        val pending = queuedBeforeTtsInit.toList()
+                        queuedBeforeTtsInit.clear()
+                        pending.forEach { it.onDone?.invoke() }
+                    }
+                }
+            }
+        }.onFailure {
+            ttsInitializing = false
+            ttsReady = false
+            val pending = queuedBeforeTtsInit.toList()
+            queuedBeforeTtsInit.clear()
+            pending.forEach { it.onDone?.invoke() }
+        }
+    }
+
+    private fun configureTtsLanguage(engine: TextToSpeech) {
+        val preferred = Locale.getDefault()
+        val result = runCatching { engine.setLanguage(preferred) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
+            runCatching { engine.setLanguage(Locale.US) }
+        }
+    }
+
+    private fun flushPreInitQueue() {
+        while (queuedBeforeTtsInit.isNotEmpty() && ttsReady && !isReleased) {
+            val item = queuedBeforeTtsInit.removeFirst()
+            enqueueChunkedSpeech(item.text, item.rate, item.interrupt, item.onDone)
+        }
+    }
+
+    private fun enqueueChunkedSpeech(
+        text: String,
+        rate: Float,
+        interrupt: Boolean,
+        onDone: (() -> Unit)?
+    ) {
+        val engine = textToSpeech ?: run {
+            onDone?.invoke()
+            return
+        }
+        val chunks = splitIntoChunks(text)
+        if (chunks.isEmpty()) {
+            onDone?.invoke()
+            return
+        }
+
+        if (interrupt) {
+            activeUtteranceIds.clear()
+            pendingUtteranceCallbacks.clear()
+        }
+
+        runCatching { engine.setSpeechRate(rate) }
+
+        var queuedAny = false
+        chunks.forEachIndexed { index, chunk ->
+            val utteranceId = "ansu_${UUID.randomUUID()}"
+            val isFirst = index == 0
+            val isLast = index == chunks.lastIndex
+            val queueMode = if (isFirst && interrupt) {
+                TextToSpeech.QUEUE_FLUSH
+            } else {
+                TextToSpeech.QUEUE_ADD
+            }
+
+            activeUtteranceIds.add(utteranceId)
+            if (isLast && onDone != null) {
+                pendingUtteranceCallbacks[utteranceId] = onDone
+            }
+
+            val status = runCatching {
+                engine.speak(chunk, queueMode, null, utteranceId)
+            }.getOrDefault(TextToSpeech.ERROR)
+
+            if (status == TextToSpeech.SUCCESS) {
+                queuedAny = true
+            } else {
+                activeUtteranceIds.remove(utteranceId)
+                pendingUtteranceCallbacks.remove(utteranceId)
+            }
+        }
+
+        if (queuedAny) {
+            _isSpeaking.value = true
+            startTtsPulse()
+        } else {
+            _isSpeaking.value = false
+            stopTtsPulse()
+            onDone?.invoke()
+        }
+    }
+
+    private fun stopSpeakingInternal(resumeAutoListen: Boolean) {
+        activeUtteranceIds.clear()
+        pendingUtteranceCallbacks.clear()
+        queuedBeforeTtsInit.clear()
+        runCatching { textToSpeech?.stop() }
+        stopTtsPulse()
+        _isSpeaking.value = false
+        if (resumeAutoListen && autoListenEnabled && !userStoppedListening && !isReleased) {
+            scheduleAutoListenRetry(delayMs = 500L)
+        }
+    }
+
+    private val ttsListener = object : UtteranceProgressListener() {
+        override fun onStart(utteranceId: String?) {
+            mainScope.launch {
+                if (isReleased) return@launch
+                _isSpeaking.value = true
+                startTtsPulse()
+            }
+        }
+
+        override fun onDone(utteranceId: String?) {
+            handleUtteranceFinished(utteranceId)
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onError(utteranceId: String?) {
+            handleUtteranceFinished(utteranceId)
+        }
+
+        override fun onError(utteranceId: String?, errorCode: Int) {
+            handleUtteranceFinished(utteranceId)
+        }
+    }
+
+    private fun handleUtteranceFinished(utteranceId: String?) {
+        mainScope.launch {
+            if (utteranceId != null) {
+                activeUtteranceIds.remove(utteranceId)
+                pendingUtteranceCallbacks.remove(utteranceId)?.invoke()
+            }
+            if (activeUtteranceIds.isEmpty()) {
+                _isSpeaking.value = false
+                stopTtsPulse()
+                if (!isReleased && autoListenEnabled && !userStoppedListening && activeOnResult != null) {
+                    scheduleAutoListenRetry(delayMs = 650L)
+                }
+            }
+        }
+    }
+
+    private fun startTtsPulse() {
+        if (ttsPulseJob?.isActive == true) return
+        ttsPulseJob = mainScope.launch {
+            var phase = 0.0
+            while (isActive && _isSpeaking.value && !isReleased) {
+                val primary = abs(sin(phase))
+                val secondary = abs(sin(phase * 2.3 + 0.7))
+                val level = (0.18f + (primary * 0.36f + secondary * 0.24f)).toFloat().coerceIn(0.12f, 0.82f)
+                _voiceLevel.value = level
+                phase += 0.32
+                delay(50L)
+            }
+            if (!_isListening.value) {
+                _voiceLevel.value = 0f
+            }
+        }
+    }
+
+    private fun stopTtsPulse() {
+        ttsPulseJob?.cancel()
+        ttsPulseJob = null
+        if (!_isListening.value) {
+            _voiceLevel.value = 0f
+        }
+    }
+
+    private fun sanitizeForSpeech(raw: String): String {
+        return raw
+            .replace(Regex("```[\\s\\S]*?```"), " code block omitted ")
+            .replace(Regex("[*_`#~>]+"), " ")
+            .replace(Regex("\\[(.*?)]\\((.*?)\\)"), "$1")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun splitIntoChunks(text: String, maxChunkChars: Int = 220): List<String> {
+        val sentences = text.split(Regex("(?<=[.!?।])\\s+|\\n+"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+
+        val chunks = mutableListOf<String>()
+        for (sentence in sentences) {
+            if (sentence.length <= maxChunkChars) {
+                chunks.add(sentence)
+            } else {
+                val words = sentence.split(" ")
+                val current = StringBuilder()
+                for (word in words) {
+                    if (current.isNotEmpty() && current.length + word.length + 1 > maxChunkChars) {
+                        chunks.add(current.toString())
+                        current.clear()
+                    }
+                    if (current.isNotEmpty()) current.append(' ')
+                    current.append(word)
+                }
+                if (current.isNotEmpty()) chunks.add(current.toString())
+            }
+        }
+        return chunks
+    }
+
+    private fun errorMessageFor(code: Int): String = when (code) {
+        SpeechRecognizer.ERROR_AUDIO -> "Audio recording error."
+        SpeechRecognizer.ERROR_CLIENT -> "Speech client error."
+        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission denied."
+        SpeechRecognizer.ERROR_NETWORK -> "Network error during speech recognition."
+        SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "Speech network request timed out."
+        SpeechRecognizer.ERROR_NO_MATCH -> "Didn't catch that. Try again."
+        SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "Speech recognizer is busy."
+        SpeechRecognizer.ERROR_SERVER -> "Speech service error."
+        SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "No speech detected."
+        SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "Selected language is not supported."
+        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "Speech language pack unavailable."
+        else -> "Speech recognition error ($code)."
+    }
+
+    companion object {
+        private const val MAX_AUTO_LISTEN_RETRIES = 6
+        private const val MAX_BACKOFF_MS = 8000L
+    }
+}

@@ -1,0 +1,855 @@
+package com.ansu.ai.ui.screens
+
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
+import androidx.compose.material3.TabRowDefaults.SecondaryIndicator
+import androidx.compose.material3.TabRowDefaults.tabIndicatorOffset
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.ansu.ai.di.AppContainer
+import com.ansu.ai.studio.CodeTemplates
+import com.ansu.ai.ui.components.EmptyStatePanel
+import com.ansu.ai.ui.components.ObsidianCard
+import com.ansu.ai.ui.components.StatusPill
+import com.ansu.ai.ui.theme.AnsuColors
+import kotlinx.coroutines.launch
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun StudioScreen(
+    container: AppContainer,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    val scope = rememberCoroutineScope()
+
+    val projects by container.codeStudioEngine.projects.collectAsState()
+    val activeProject by container.codeStudioEngine.activeProject.collectAsState()
+    val activeFiles by container.codeStudioEngine.activeFiles.collectAsState()
+    val consoleLogs by container.codeStudioEngine.consoleLogs.collectAsState()
+
+    var subTab by remember { mutableIntStateOf(0) } // 0 = Files, 1 = Code, 2 = Preview
+    var selectedFilePath by remember { mutableStateOf<String?>(null) }
+    var editorText by remember { mutableStateOf("") }
+    var editorDirty by remember { mutableStateOf(false) }
+
+    var showNewProjectDialog by remember { mutableStateOf(false) }
+    var showNewFileDialog by remember { mutableStateOf(false) }
+    var showDeleteProjectConfirm by remember { mutableStateOf(false) }
+    var termuxDialogCommand by remember { mutableStateOf<String?>(null) }
+
+    var previewHtml by remember { mutableStateOf("") }
+    var previewReloadKey by remember { mutableIntStateOf(0) }
+    var consoleOpen by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        container.codeStudioEngine.refreshProjects()
+    }
+
+    LaunchedEffect(activeProject?.id, activeFiles) {
+        val current = activeFiles.firstOrNull { it.path == selectedFilePath }
+            ?: activeFiles.firstOrNull { it.path == activeProject?.entryFile }
+            ?: activeFiles.firstOrNull()
+        if (current != null && (!editorDirty || current.path != selectedFilePath)) {
+            selectedFilePath = current.path
+            editorText = current.content
+            editorDirty = false
+        } else if (current == null) {
+            selectedFilePath = null
+            editorText = ""
+            editorDirty = false
+        }
+    }
+
+    LaunchedEffect(activeProject?.id, subTab, previewReloadKey) {
+        val projId = activeProject?.id ?: return@LaunchedEffect
+        if (subTab == 2) {
+            previewHtml = container.codeStudioEngine.buildPreviewHtml(projId)
+        }
+    }
+
+    Column(
+        modifier = modifier
+            .fillMaxSize()
+            .background(AnsuColors.ObsidianBg)
+    ) {
+        // Project selector + actions header
+        Surface(
+            color = AnsuColors.ObsidianSurface,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Rounded.Code,
+                            contentDescription = null,
+                            tint = AnsuColors.SignalMint,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Code Studio", style = MaterialTheme.typography.titleLarge)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = { showNewProjectDialog = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(Icons.Rounded.Add, contentDescription = "New project", tint = AnsuColors.ElectricCyan)
+                        }
+                        if (activeProject != null) {
+                            IconButton(
+                                onClick = {
+                                    val proj = activeProject ?: return@IconButton
+                                    scope.launch {
+                                        val intent = container.codeStudioEngine.createShareIntent(proj.id)
+                                        if (intent != null) {
+                                            runCatching {
+                                                context.startActivity(Intent.createChooser(intent, "Share ${proj.name}"))
+                                            }.onFailure {
+                                                container.notifyUser("Unable to open share sheet.")
+                                            }
+                                        } else {
+                                            container.notifyUser("ZIP export failed for ${proj.name}")
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.Share, contentDescription = "Export ZIP", tint = AnsuColors.TextPrimary, modifier = Modifier.size(19.dp))
+                            }
+                            IconButton(
+                                onClick = {
+                                    val proj = activeProject ?: return@IconButton
+                                    scope.launch {
+                                        val cmd = container.codeStudioEngine.buildTermuxCommand(proj.id)
+                                        val intent = container.codeStudioEngine.createTermuxRunIntent(proj.id)
+                                        val launched = runCatching {
+                                            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                            context.startActivity(intent)
+                                            true
+                                        }.getOrDefault(false)
+                                        if (!launched) {
+                                            termuxDialogCommand = cmd
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.Terminal, contentDescription = "Open in Termux", tint = AnsuColors.NeuralViolet, modifier = Modifier.size(19.dp))
+                            }
+                            IconButton(
+                                onClick = { showDeleteProjectConfirm = true },
+                                modifier = Modifier.size(36.dp)
+                            ) {
+                                Icon(Icons.Rounded.Delete, contentDescription = "Delete project", tint = AnsuColors.SignalRose.copy(alpha = 0.85f), modifier = Modifier.size(19.dp))
+                            }
+                        }
+                    }
+                }
+
+                // Horizontal project selector chips
+                if (projects.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        projects.forEach { proj ->
+                            val selected = proj.id == activeProject?.id
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    editorDirty = false
+                                    scope.launch { container.codeStudioEngine.openProject(proj.id) }
+                                },
+                                label = { Text(proj.name, maxLines = 1) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.Folder,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = AnsuColors.ElectricCyanDim,
+                                    selectedLabelColor = AnsuColors.ElectricCyan,
+                                    selectedLeadingIconColor = AnsuColors.ElectricCyan,
+                                    containerColor = AnsuColors.ObsidianElevated
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = AnsuColors.SubtleBorder,
+                                    selectedBorderColor = AnsuColors.CyanBorder
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Sub-tabs: Files | Code | Live Preview
+        TabRow(
+            selectedTabIndex = subTab,
+            containerColor = AnsuColors.ObsidianSurface,
+            contentColor = AnsuColors.ElectricCyan,
+            indicator = { positions ->
+                SecondaryIndicator(
+                    modifier = Modifier.tabIndicatorOffset(positions[subTab]),
+                    color = AnsuColors.ElectricCyan
+                )
+            }
+        ) {
+            Tab(
+                selected = subTab == 0,
+                onClick = { subTab = 0 },
+                text = { Text("Files (${activeFiles.size})") }
+            )
+            Tab(
+                selected = subTab == 1,
+                onClick = { subTab = 1 },
+                text = { Text(if (editorDirty) "Code *" else "Code") }
+            )
+            Tab(
+                selected = subTab == 2,
+                onClick = {
+                    subTab = 2
+                    previewReloadKey++
+                },
+                text = { Text("Live Preview") }
+            )
+        }
+
+        HorizontalDivider(color = AnsuColors.SubtleBorder)
+
+        val currentProject = activeProject
+        if (currentProject == null) {
+            EmptyStatePanel(
+                icon = Icons.Rounded.Code,
+                title = "No project yet",
+                subtitle = "Create a Web App, Todo App, Calculator, Neon Dodge game, Python CLI, or Compose scaffold.",
+                accent = AnsuColors.SignalMint
+            )
+            Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                Button(
+                    onClick = { showNewProjectDialog = true },
+                    colors = ButtonDefaults.buttonColors(containerColor = AnsuColors.ElectricCyan, contentColor = Color(0xFF04141A))
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("New Project")
+                }
+            }
+        } else {
+            when (subTab) {
+                0 -> {
+                    // Files Tab
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column {
+                                Text(currentProject.name, style = MaterialTheme.typography.titleMedium)
+                                Text(
+                                    text = "${currentProject.templateType} · Entry: ${currentProject.entryFile}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = { showNewFileDialog = true },
+                                border = BorderStroke(1.dp, AnsuColors.CyanBorder)
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, tint = AnsuColors.ElectricCyan, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("New File", color = AnsuColors.ElectricCyan)
+                            }
+                        }
+                        LazyColumn(
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            items(activeFiles, key = { it.path }) { file ->
+                                val isEntry = file.path == currentProject.entryFile
+                                ObsidianCard(
+                                    containerColor = if (file.path == selectedFilePath) AnsuColors.ObsidianHigher else AnsuColors.ObsidianElevated,
+                                    borderColor = if (file.path == selectedFilePath) AnsuColors.CyanBorder else AnsuColors.SubtleBorder,
+                                    cornerRadius = 14.dp,
+                                    contentPadding = 12.dp,
+                                    onClick = {
+                                        selectedFilePath = file.path
+                                        editorText = file.content
+                                        editorDirty = false
+                                        subTab = 1
+                                    }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Description,
+                                            contentDescription = null,
+                                            tint = if (isEntry) AnsuColors.ElectricCyan else AnsuColors.TextSecondary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(10.dp))
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = file.path,
+                                                style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace)
+                                            )
+                                            Spacer(modifier = Modifier.height(2.dp))
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                StatusPill(text = file.language.uppercase(), accent = AnsuColors.SignalMint)
+                                                if (isEntry) StatusPill(text = "ENTRY", accent = AnsuColors.ElectricCyan)
+                                                Text(
+                                                    "${file.content.length} chars",
+                                                    style = MaterialTheme.typography.bodySmall
+                                                )
+                                            }
+                                        }
+                                        IconButton(
+                                            onClick = {
+                                                scope.launch {
+                                                    container.codeStudioEngine.deleteFile(currentProject.id, file.path)
+                                                    if (selectedFilePath == file.path) {
+                                                        selectedFilePath = null
+                                                        editorDirty = false
+                                                    }
+                                                }
+                                            }
+                                        ) {
+                                            Icon(
+                                                Icons.Rounded.Delete,
+                                                contentDescription = "Delete file",
+                                                tint = AnsuColors.TextMuted,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                1 -> {
+                    // Code Editor Tab
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(AnsuColors.ObsidianSurface)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = selectedFilePath ?: "Select a file",
+                                style = MaterialTheme.typography.labelLarge.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = AnsuColors.ElectricCyan
+                                ),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Surface(
+                                    onClick = {
+                                        val path = selectedFilePath ?: return@Surface
+                                        container.submitPrompt(
+                                            text = "Edit the file '$path' in Code Studio project '${currentProject.name}' to improve its UI and add polish.",
+                                            navigateToAssistant = true
+                                        )
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = AnsuColors.NeuralVioletDim,
+                                    border = BorderStroke(1.dp, AnsuColors.VioletBorder)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = AnsuColors.NeuralViolet, modifier = Modifier.size(14.dp))
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text("Ask AI", style = MaterialTheme.typography.labelSmall.copy(color = Color(0xFFE4D8FF)))
+                                    }
+                                }
+                                Button(
+                                    onClick = {
+                                        val path = selectedFilePath ?: return@Button
+                                        scope.launch {
+                                            container.codeStudioEngine.writeFile(currentProject.id, path, editorText)
+                                            editorDirty = false
+                                            container.notifyUser("Saved $path")
+                                        }
+                                    },
+                                    enabled = selectedFilePath != null && editorDirty,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AnsuColors.SignalMint,
+                                        contentColor = Color(0xFF042016)
+                                    )
+                                ) {
+                                    Icon(Icons.Rounded.Save, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Save", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+
+                        if (selectedFilePath == null) {
+                            EmptyStatePanel(
+                                icon = Icons.Rounded.Description,
+                                title = "No file selected",
+                                subtitle = "Pick a file in the Files tab to edit its source code."
+                            )
+                        } else {
+                            OutlinedTextField(
+                                value = editorText,
+                                onValueChange = {
+                                    editorText = it
+                                    editorDirty = true
+                                },
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .padding(8.dp),
+                                textStyle = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    color = AnsuColors.TextPrimary,
+                                    lineHeight = MaterialTheme.typography.bodyMedium.lineHeight
+                                ),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedContainerColor = Color(0xFF0A0E17),
+                                    unfocusedContainerColor = Color(0xFF0A0E17),
+                                    focusedBorderColor = AnsuColors.CyanBorder,
+                                    unfocusedBorderColor = AnsuColors.SubtleBorder,
+                                    cursorColor = AnsuColors.ElectricCyan
+                                )
+                            )
+                        }
+                    }
+                }
+
+                2 -> {
+                    // Live Preview Tab
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(AnsuColors.ObsidianSurface)
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = AnsuColors.SignalMint, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "Running ${currentProject.name}",
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Surface(
+                                    onClick = { consoleOpen = !consoleOpen },
+                                    shape = RoundedCornerShape(50),
+                                    color = if (consoleOpen) AnsuColors.ElectricCyanDim else AnsuColors.ObsidianElevated,
+                                    border = BorderStroke(1.dp, if (consoleOpen) AnsuColors.CyanBorder else AnsuColors.SubtleBorder)
+                                ) {
+                                    Text(
+                                        text = "Console (${consoleLogs.size})",
+                                        style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.ElectricCyan),
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                    )
+                                }
+                                IconButton(
+                                    onClick = { previewReloadKey++ },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Refresh, contentDescription = "Reload preview", tint = AnsuColors.TextPrimary, modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+
+                        Box(modifier = Modifier.weight(1f)) {
+                            AndroidView(
+                                modifier = Modifier.fillMaxSize(),
+                                factory = { ctx ->
+                                    WebView(ctx).apply {
+                                        settings.javaScriptEnabled = true
+                                        settings.domStorageEnabled = true
+                                        settings.allowFileAccess = false
+                                        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                        webViewClient = WebViewClient()
+                                        webChromeClient = WebChromeClient()
+                                        addJavascriptInterface(
+                                            container.codeStudioEngine.consoleJsBridge,
+                                            "AnsuConsoleBridge"
+                                        )
+                                    }
+                                },
+                                update = { webView ->
+                                    if (previewHtml.isNotBlank()) {
+                                        val tagKey = "$previewReloadKey:${previewHtml.hashCode()}"
+                                        if (webView.tag != tagKey) {
+                                            webView.tag = tagKey
+                                            webView.loadDataWithBaseURL(
+                                                "https://ansu-studio.local/",
+                                                previewHtml,
+                                                "text/html",
+                                                "utf-8",
+                                                null
+                                            )
+                                        }
+                                    }
+                                }
+                            )
+                        }
+
+                        AnimatedVisibility(
+                            visible = consoleOpen,
+                            enter = expandVertically(),
+                            exit = shrinkVertically()
+                        ) {
+                            Surface(
+                                color = AnsuColors.ObsidianSurface,
+                                border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 120.dp, max = 200.dp)
+                            ) {
+                                Column {
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text("Runtime Console", style = MaterialTheme.typography.labelMedium.copy(color = AnsuColors.ElectricCyan))
+                                        IconButton(
+                                            onClick = { container.codeStudioEngine.clearConsoleLogs() },
+                                            modifier = Modifier.size(28.dp)
+                                        ) {
+                                            Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear console", tint = AnsuColors.TextMuted, modifier = Modifier.size(16.dp))
+                                        }
+                                    }
+                                    HorizontalDivider(color = AnsuColors.SubtleBorder)
+                                    if (consoleLogs.isEmpty()) {
+                                        Text(
+                                            "No console output yet.",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            modifier = Modifier.padding(12.dp)
+                                        )
+                                    } else {
+                                        LazyColumn(
+                                            contentPadding = PaddingValues(10.dp),
+                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                        ) {
+                                            items(consoleLogs) { entry ->
+                                                Text(
+                                                    text = entry,
+                                                    style = MaterialTheme.typography.bodySmall.copy(
+                                                        fontFamily = FontFamily.Monospace,
+                                                        color = if (entry.contains("[ERROR]")) AnsuColors.SignalRose else AnsuColors.TextSecondary
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showNewProjectDialog) {
+        NewProjectDialog(
+            onDismiss = { showNewProjectDialog = false },
+            onCreate = { name, templateId ->
+                showNewProjectDialog = false
+                scope.launch {
+                    container.codeStudioEngine.createProject(name = name, templateType = templateId)
+                    subTab = 2
+                    previewReloadKey++
+                    container.notifyUser("Created $name")
+                }
+            }
+        )
+    }
+
+    if (showNewFileDialog && activeProject != null) {
+        var fileName by remember { mutableStateOf("script.js") }
+        AlertDialog(
+            onDismissRequest = { showNewFileDialog = false },
+            containerColor = AnsuColors.ObsidianElevated,
+            title = { Text("Create New File") },
+            text = {
+                OutlinedTextField(
+                    value = fileName,
+                    onValueChange = { fileName = it },
+                    label = { Text("File path (e.g. app.js)") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val path = fileName.trim()
+                        val proj = activeProject ?: return@Button
+                        if (path.isNotEmpty()) {
+                            showNewFileDialog = false
+                            scope.launch {
+                                container.codeStudioEngine.writeFile(proj.id, path, "")
+                                selectedFilePath = path
+                                editorText = ""
+                                editorDirty = false
+                                subTab = 1
+                            }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AnsuColors.ElectricCyan, contentColor = Color(0xFF04141A))
+                ) { Text("Create") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNewFileDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showDeleteProjectConfirm && activeProject != null) {
+        val proj = activeProject!!
+        AlertDialog(
+            onDismissRequest = { showDeleteProjectConfirm = false },
+            containerColor = AnsuColors.ObsidianElevated,
+            title = { Text("Delete '${proj.name}'?") },
+            text = { Text("All project files will be permanently removed from this device.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showDeleteProjectConfirm = false
+                        scope.launch {
+                            container.codeStudioEngine.deleteProject(proj.id)
+                            container.notifyUser("Deleted ${proj.name}")
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AnsuColors.SignalRose, contentColor = Color.White)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteProjectConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    termuxDialogCommand?.let { cmd ->
+        AlertDialog(
+            onDismissRequest = { termuxDialogCommand = null },
+            containerColor = AnsuColors.ObsidianElevated,
+            title = { Text("Run in Termux") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Termux isn't installed or blocked intent launch. Copy this command to run manually:",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = AnsuColors.ObsidianBg,
+                        border = BorderStroke(1.dp, AnsuColors.SubtleBorder)
+                    ) {
+                        Text(
+                            text = cmd,
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                color = AnsuColors.ElectricCyan
+                            ),
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(cmd))
+                        container.notifyUser("Command copied")
+                        termuxDialogCommand = null
+                    }
+                ) { Text("Copy") }
+            },
+            dismissButton = {
+                TextButton(onClick = { termuxDialogCommand = null }) { Text("Close") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun NewProjectDialog(
+    onDismiss: () -> Unit,
+    onCreate: (name: String, templateId: String) -> Unit
+) {
+    var name by remember { mutableStateOf("My Ansu App") }
+    var selectedTemplate by remember { mutableStateOf(CodeTemplates.templates.first().id) }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AnsuColors.ObsidianElevated,
+        title = { Text("New Studio Project") },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Project name") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Text("Starter Template", style = MaterialTheme.typography.labelLarge)
+                CodeTemplates.templates.forEach { spec ->
+                    val chosen = spec.id == selectedTemplate
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (chosen) AnsuColors.ElectricCyanDim else AnsuColors.ObsidianSurface,
+                        border = BorderStroke(1.dp, if (chosen) AnsuColors.CyanBorder else AnsuColors.SubtleBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { selectedTemplate = spec.id }
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    spec.displayName,
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        color = if (chosen) AnsuColors.ElectricCyan else AnsuColors.TextPrimary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                )
+                                StatusPill(text = spec.entryFile, accent = AnsuColors.SignalMint)
+                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(spec.description, style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onCreate(name.trim().ifBlank { "My Ansu App" }, selectedTemplate) },
+                colors = ButtonDefaults.buttonColors(containerColor = AnsuColors.ElectricCyan, contentColor = Color(0xFF04141A))
+            ) { Text("Create & Run") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Cancel") }
+        }
+    )
+}

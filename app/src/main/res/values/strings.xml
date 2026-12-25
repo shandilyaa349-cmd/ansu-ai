@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ansu AI</string>
+    <string name="accessibility_service_label">Ansu AI Screen Assistant</string>
+    <string name="accessibility_service_description">Allows Ansu AI to read on-screen UI elements and perform taps, typing, scrolling, and navigation actions you approve.</string>
+    <string name="notification_channel_overlay">Floating Assistant</string>
+    <string name="notification_channel_overlay_desc">Keeps the Ansu AI floating orb and voice controls active over other apps.</string>
+    <string name="notification_channel_actions">Assistant Actions</string>
+    <string name="notification_channel_actions_desc">Shows progress and approval alerts for autonomous phone tasks.</string>
+</resources>

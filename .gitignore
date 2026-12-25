@@ -1,0 +1,30 @@
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Local configuration (SDK location, secrets)
+local.properties
+
+# Gradle & build caches
+.gradle/
+build/
+app/build/
+*/build/
+
+# IDE files
+.idea/
+*.iml
+.vscode/
+.DS_Store
+
+# Keystores & signing
+*.jks
+*.keystore
+
+# Logs & temp
+*.log
+captures/
+.externalNativeBuild/
+.cxx/

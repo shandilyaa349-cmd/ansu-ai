@@ -80,6 +80,7 @@ class FloatingAssistantService : Service(), OverlayController {
     private var commandBarView: View? = null
     private var commandBarParams: WindowManager.LayoutParams? = null
     private var commandInput: EditText? = null
+    private var commandPauseBtn: TextView? = null
 
     private var approvalCardView: View? = null
     private var approvalCardParams: WindowManager.LayoutParams? = null
@@ -231,6 +232,21 @@ class FloatingAssistantService : Service(), OverlayController {
             }
         }
         serviceScope.launch {
+            OverlayBridge.isPaused.collect { paused ->
+                if (isPaused != paused) {
+                    isPaused = paused
+                    orbView?.setPaused(paused)
+                    commandPauseBtn?.text = if (paused) "Resume" else "Pause"
+                    if (paused) {
+                        annotationManager.clearAnnotations()
+                    }
+                    if (isOrbAttached) {
+                        notificationManager?.notify(NOTIFICATION_ID, buildNotification())
+                    }
+                }
+            }
+        }
+        serviceScope.launch {
             OverlayBridge.voiceLevel.collect { level ->
                 orbView?.setVoiceLevel(level)
             }
@@ -247,6 +263,21 @@ class FloatingAssistantService : Service(), OverlayController {
                 } else {
                     showApprovalOverlay(request)
                 }
+            }
+        }
+        serviceScope.launch {
+            OverlayBridge.annotationTextColor.collect { color ->
+                annotationManager.updateStyle(textColorHex = color)
+            }
+        }
+        serviceScope.launch {
+            OverlayBridge.annotationBgColor.collect { color ->
+                annotationManager.updateStyle(bgColorHex = color)
+            }
+        }
+        serviceScope.launch {
+            OverlayBridge.annotationAccentColor.collect { color ->
+                annotationManager.updateStyle(accentColorHex = color)
             }
         }
     }
@@ -304,13 +335,14 @@ class FloatingAssistantService : Service(), OverlayController {
         )
 
         val stateLabel = when {
-            isPaused -> "Paused"
+            isPaused || OverlayBridge.assistantState.value == AssistantState.PAUSED -> "Paused — tap Resume"
             else -> when (OverlayBridge.assistantState.value) {
-                AssistantState.IDLE -> "Ready — tap orb to speak"
+                AssistantState.IDLE -> "Ready — tap companion to speak"
                 AssistantState.LISTENING -> "Listening…"
                 AssistantState.THINKING -> "Thinking…"
                 AssistantState.SPEAKING -> "Speaking…"
                 AssistantState.ACTING -> "Running action…"
+                AssistantState.PAUSED -> "Paused — tap Resume"
                 AssistantState.AWAITING_APPROVAL -> "Approval needed"
                 AssistantState.ERROR -> "Needs attention"
             }
@@ -508,7 +540,7 @@ class FloatingAssistantService : Service(), OverlayController {
 
     private fun updateSubtitleView(text: String?) {
         val clean = text?.trim().orEmpty()
-        if (clean.isEmpty() || isPaused || !isOrbAttached) {
+        if (clean.isEmpty() || !isOrbAttached) {
             hideSubtitleView()
             return
         }
@@ -720,6 +752,19 @@ class FloatingAssistantService : Service(), OverlayController {
             hideCommandBar()
             OverlayBridge.emitOrbTap()
         }
+        val pauseBtn = makeChipButton(
+            label = if (isPaused) "Resume" else "Pause",
+            bgColor = Color.argb(200, 30, 41, 59),
+            textColor = Color.parseColor("#FBBF24")
+        ) {
+            val nextPaused = !isPaused
+            isPaused = nextPaused
+            OverlayBridge.setPaused(nextPaused)
+            orbView?.setPaused(nextPaused)
+            commandPauseBtn?.text = if (nextPaused) "Resume" else "Pause"
+            if (nextPaused) annotationManager.clearAnnotations()
+            notificationManager?.notify(NOTIFICATION_ID, buildNotification())
+        }.also { commandPauseBtn = it }
         val clearBtn = makeChipButton("Clear", Color.argb(200, 30, 41, 59), Color.parseColor("#CBD5E1")) {
             annotationManager.clearAnnotations()
         }
@@ -737,7 +782,8 @@ class FloatingAssistantService : Service(), OverlayController {
             hideCommandBar()
         }
 
-        listOf(micBtn, clearBtn, appBtn, stopBtn, closeBtn).forEachIndexed { idx, btn ->
+        // Row 2: primary controls; Row 3: secondary controls so buttons never clip on narrow screens
+        listOf(micBtn, pauseBtn, stopBtn, closeBtn).forEachIndexed { idx, btn ->
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -747,7 +793,28 @@ class FloatingAssistantService : Service(), OverlayController {
             actionsRow.addView(btn, lp)
         }
 
+        val secondaryRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = (6 * dp).toInt()
+            }
+        }
+        listOf(clearBtn, appBtn).forEachIndexed { idx, btn ->
+            val lp = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                if (idx > 0) marginStart = (6 * dp).toInt()
+            }
+            secondaryRow.addView(btn, lp)
+        }
+
         container.addView(actionsRow)
+        container.addView(secondaryRow)
         return container
     }
 
@@ -769,6 +836,7 @@ class FloatingAssistantService : Service(), OverlayController {
         }
         commandBarView = null
         commandInput = null
+        commandPauseBtn = null
     }
 
     // --- Floating Approval Overlay Card ---
@@ -997,7 +1065,7 @@ class FloatingAssistantService : Service(), OverlayController {
         const val ACTION_STOP = "com.ansu.ai.overlay.ACTION_STOP"
         const val ACTION_TOGGLE_PAUSE = "com.ansu.ai.overlay.ACTION_TOGGLE_PAUSE"
 
-        private const val ORB_SIZE_DP = 64f
+        private const val ORB_SIZE_DP = 70f
         private const val EDGE_MARGIN_DP = 10f
         private const val TOP_SAFE_DP = 44f
         private const val BOTTOM_SAFE_DP = 56f

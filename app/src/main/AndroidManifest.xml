@@ -123,6 +123,11 @@
                 android:value="Floating AI assistant overlay, voice trigger, and live screen annotations requested by the user." />
         </service>
 
+        <service
+            android:name=".capture.ScreenCaptureService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
+
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

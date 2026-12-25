@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
@@ -39,12 +40,14 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.ansu.ai.core.model.AssistantState
 import com.ansu.ai.ui.theme.AnsuColors
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
 
 /**
- * Interactive 60fps Jetpack Compose Canvas AI Assistant Orb.
- * Reacts smoothly to [AssistantState] and live audio [voiceLevel] (`0f..1f`).
+ * Expressive 60fps Jetpack Compose Canvas AI companion character orb.
+ * Features blinking glowing eyes, rotating plasma halo, orbiting neural dots,
+ * audio-reactive equalizer bars, and distinct personality for every [AssistantState].
  */
 @Composable
 fun AssistantOrb(
@@ -56,7 +59,7 @@ fun AssistantOrb(
 ) {
     var pressed by remember { mutableStateOf(false) }
     val pressScale by animateFloatAsState(
-        targetValue = if (pressed) 0.91f else 1f,
+        targetValue = if (pressed) 0.90f else 1f,
         animationSpec = spring(dampingRatio = 0.55f, stiffness = 500f),
         label = "orbPressScale"
     )
@@ -80,7 +83,7 @@ fun AssistantOrb(
         initialValue = 360f,
         targetValue = 0f,
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 6800, easing = LinearEasing),
+            animation = tween(durationMillis = 7000, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orbSpinSlow"
@@ -98,11 +101,36 @@ fun AssistantOrb(
         initialValue = 0f,
         targetValue = (Math.PI * 2.0).toFloat(),
         animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 900, easing = LinearEasing),
+            animation = tween(durationMillis = 850, easing = LinearEasing),
             repeatMode = RepeatMode.Restart
         ),
         label = "orbWavePhase"
     )
+    val blinkCycle by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 3600, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "orbBlinkCycle"
+    )
+    val glance by transition.animateFloat(
+        initialValue = -1f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1400, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "orbGlance"
+    )
+
+    val blinkFactor = when {
+        blinkCycle > 0.94f -> 0.14f
+        blinkCycle > 0.90f -> 0.14f + (0.94f - blinkCycle) / 0.04f * 0.86f
+        blinkCycle > 0.86f -> 1f - (blinkCycle - 0.86f) / 0.04f * 0.86f
+        else -> 1f
+    }
 
     val primaryColor = when (state) {
         AssistantState.IDLE -> AnsuColors.ElectricCyan
@@ -110,6 +138,7 @@ fun AssistantOrb(
         AssistantState.THINKING -> AnsuColors.NeuralViolet
         AssistantState.ACTING -> Color(0xFF38BDF8)
         AssistantState.SPEAKING -> AnsuColors.SignalMint
+        AssistantState.PAUSED -> Color(0xFF64748B)
         AssistantState.AWAITING_APPROVAL -> AnsuColors.SignalAmber
         AssistantState.ERROR -> AnsuColors.SignalRose
     }
@@ -120,16 +149,18 @@ fun AssistantOrb(
         AssistantState.THINKING -> AnsuColors.ElectricCyan
         AssistantState.ACTING -> AnsuColors.NeuralViolet
         AssistantState.SPEAKING -> AnsuColors.ElectricCyan
+        AssistantState.PAUSED -> Color(0xFF67E8F9)
         AssistantState.AWAITING_APPROVAL -> Color(0xFFFBBF24)
         AssistantState.ERROR -> Color(0xFFF97316)
     }
 
     val description = when (state) {
-        AssistantState.IDLE -> "Assistant orb idle. Tap to talk."
+        AssistantState.IDLE -> "Assistant character idle. Tap to talk."
         AssistantState.LISTENING -> "Assistant listening. Tap to stop."
         AssistantState.THINKING -> "Assistant thinking. Tap to interrupt."
         AssistantState.ACTING -> "Assistant acting on device. Tap to interrupt."
         AssistantState.SPEAKING -> "Assistant speaking. Tap to interrupt."
+        AssistantState.PAUSED -> "Assistant paused. Tap to resume or talk."
         AssistantState.AWAITING_APPROVAL -> "Approval required for next action."
         AssistantState.ERROR -> "Assistant error. Tap to retry with voice."
     }
@@ -158,23 +189,23 @@ fun AssistantOrb(
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
-            val center = Offset(this.size.width / 2f, this.size.height / 2f)
             val minDim = this.size.minDimension
-            val baseRadius = minDim * 0.30f
+            val bobOffset = if (state == AssistantState.PAUSED) 0f else (breathe - 0.5f) * minDim * 0.03f
+            val center = Offset(this.size.width / 2f, this.size.height / 2f + bobOffset)
+            val baseRadius = minDim * 0.305f
             val levelBoost = if (state == AssistantState.LISTENING || state == AssistantState.SPEAKING) {
-                smoothLevel * minDim * 0.08f
+                smoothLevel * minDim * 0.055f
             } else {
                 0f
             }
-            val breatheBoost = breathe * minDim * 0.025f
-            val coreRadius = baseRadius + levelBoost + breatheBoost
+            val coreRadius = baseRadius + levelBoost + breathe * minDim * 0.015f
 
-            // Outer ambient halo glow
+            // Ambient radial halo
             drawCircle(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        primaryColor.copy(alpha = 0.34f + breathe * 0.14f + smoothLevel * 0.2f),
-                        secondaryColor.copy(alpha = 0.14f),
+                        primaryColor.copy(alpha = (if (state == AssistantState.PAUSED) 0.18f else 0.34f) + breathe * 0.12f + smoothLevel * 0.2f),
+                        secondaryColor.copy(alpha = 0.12f),
                         Color.Transparent
                     ),
                     center = center,
@@ -196,24 +227,29 @@ fun AssistantOrb(
             }
 
             // Rotating plasma gradient arcs
-            val outerArcRadius = minDim * 0.40f
-            val arcStroke = (minDim * 0.026f).coerceAtLeast(2.2f)
+            val outerArcRadius = minDim * 0.405f
+            val arcStroke = (minDim * 0.024f).coerceAtLeast(2f)
             val arcTopLeft = Offset(center.x - outerArcRadius, center.y - outerArcRadius)
             val arcSize = Size(outerArcRadius * 2f, outerArcRadius * 2f)
 
-            rotate(degrees = if (state == AssistantState.THINKING || state == AssistantState.ACTING) spinFast else spinSlow * 0.7f, pivot = center) {
+            val arcSpeed = when (state) {
+                AssistantState.THINKING, AssistantState.ACTING -> spinFast
+                AssistantState.PAUSED -> 20f
+                else -> spinSlow * 0.7f
+            }
+            rotate(degrees = arcSpeed, pivot = center) {
                 drawArc(
                     brush = Brush.sweepGradient(
                         colors = listOf(
                             Color.Transparent,
-                            primaryColor.copy(alpha = 0.92f),
-                            secondaryColor.copy(alpha = 0.85f),
+                            primaryColor.copy(alpha = if (state == AssistantState.PAUSED) 0.45f else 0.9f),
+                            secondaryColor.copy(alpha = if (state == AssistantState.PAUSED) 0.35f else 0.85f),
                             Color.Transparent
                         ),
                         center = center
                     ),
                     startAngle = 0f,
-                    sweepAngle = 210f,
+                    sweepAngle = if (state == AssistantState.PAUSED) 140f else 210f,
                     useCenter = false,
                     topLeft = arcTopLeft,
                     size = arcSize,
@@ -221,153 +257,244 @@ fun AssistantOrb(
                 )
             }
 
-            val innerArcRadius = minDim * 0.355f
-            val innerTopLeft = Offset(center.x - innerArcRadius, center.y - innerArcRadius)
-            val innerSize = Size(innerArcRadius * 2f, innerArcRadius * 2f)
-            rotate(degrees = -spinFast * if (state == AssistantState.THINKING || state == AssistantState.ACTING) 1.35f else 0.45f, pivot = center) {
-                drawArc(
-                    color = secondaryColor.copy(alpha = 0.7f),
-                    startAngle = 20f,
-                    sweepAngle = 115f,
-                    useCenter = false,
-                    topLeft = innerTopLeft,
-                    size = innerSize,
-                    style = Stroke(width = arcStroke * 0.7f, cap = StrokeCap.Round)
-                )
-                drawArc(
-                    color = primaryColor.copy(alpha = 0.5f),
-                    startAngle = 210f,
-                    sweepAngle = 80f,
-                    useCenter = false,
-                    topLeft = innerTopLeft,
-                    size = innerSize,
-                    style = Stroke(width = arcStroke * 0.55f, cap = StrokeCap.Round)
-                )
+            // Audio-reactive side equalizer bars for LISTENING / SPEAKING
+            if (state == AssistantState.LISTENING || state == AssistantState.SPEAKING) {
+                val barW = (minDim * 0.024f).coerceAtLeast(2.2f)
+                for (side in listOf(-1f, 1f)) {
+                    for (i in 0 until 2) {
+                        val wave = (sin(wavePhase + i * 1.4f + side) + 1f) * 0.5f
+                        val h = minDim * (0.06f + (0.08f + smoothLevel * 0.14f) * wave * (1f - i * 0.2f))
+                        val x = center.x + side * (coreRadius + minDim * (0.065f + i * 0.038f)) - barW / 2f
+                        drawRoundRect(
+                            color = if (i == 0) primaryColor else secondaryColor.copy(alpha = 0.85f),
+                            topLeft = Offset(x, center.y - h / 2f),
+                            size = Size(barW, h),
+                            cornerRadius = CornerRadius(barW / 2f, barW / 2f)
+                        )
+                    }
+                }
             }
 
-            // Obsidian deep core sphere
-            drawCircle(
+            // Orbiting neural dots during THINKING / ACTING
+            if (state == AssistantState.THINKING || state == AssistantState.ACTING) {
+                val orbitR = minDim * 0.405f
+                for (i in 0 until 3) {
+                    val angleRad = Math.toRadians((spinFast + i * 120f).toDouble())
+                    drawCircle(
+                        color = if (i == 0) primaryColor else secondaryColor,
+                        radius = (minDim * 0.028f).coerceAtLeast(2.5f),
+                        center = Offset(
+                            center.x + (cos(angleRad) * orbitR).toFloat(),
+                            center.y + (sin(angleRad) * orbitR).toFloat()
+                        )
+                    )
+                }
+            }
+
+            // Obsidian holographic pod body
+            val bodySize = Size(coreRadius * 2.08f, coreRadius * 1.88f)
+            val bodyTopLeft = Offset(center.x - bodySize.width / 2f, center.y - bodySize.height / 2f)
+            val bodyCorner = CornerRadius(bodySize.height * 0.48f, bodySize.height * 0.48f)
+            drawRoundRect(
                 brush = Brush.radialGradient(
                     colors = listOf(
-                        AnsuColors.ObsidianElevated,
+                        Color(0xFF1D283E),
                         AnsuColors.ObsidianBg,
                         Color(0xFF04060A)
                     ),
-                    center = Offset(center.x - coreRadius * 0.25f, center.y - coreRadius * 0.25f),
-                    radius = coreRadius * 1.35f
+                    center = Offset(center.x - coreRadius * 0.28f, center.y - coreRadius * 0.35f),
+                    radius = coreRadius * 1.55f
                 ),
-                radius = coreRadius,
-                center = center
+                topLeft = bodyTopLeft,
+                size = bodySize,
+                cornerRadius = bodyCorner
             )
-
-            // Subtle glass rim stroke around core
-            drawCircle(
+            drawRoundRect(
                 brush = Brush.linearGradient(
                     colors = listOf(
-                        primaryColor.copy(alpha = 0.9f),
-                        secondaryColor.copy(alpha = 0.45f),
-                        primaryColor.copy(alpha = 0.2f)
+                        primaryColor.copy(alpha = 0.92f),
+                        secondaryColor.copy(alpha = 0.55f),
+                        primaryColor.copy(alpha = 0.25f)
                     ),
-                    start = Offset(center.x - coreRadius, center.y - coreRadius),
-                    end = Offset(center.x + coreRadius, center.y + coreRadius)
+                    start = bodyTopLeft,
+                    end = Offset(bodyTopLeft.x + bodySize.width, bodyTopLeft.y + bodySize.height)
                 ),
-                radius = coreRadius,
-                center = center,
-                style = Stroke(width = (minDim * 0.015f).coerceAtLeast(1.5f))
+                topLeft = bodyTopLeft,
+                size = bodySize,
+                cornerRadius = bodyCorner,
+                style = Stroke(width = (minDim * 0.017f).coerceAtLeast(1.6f))
             )
 
-            // Inner glowing energy nucleus / state glyph
+            // Face visor glass plate
+            val visorW = bodySize.width * 0.78f
+            val visorH = bodySize.height * 0.62f
+            val visorTL = Offset(center.x - visorW / 2f, center.y - visorH / 2f + bodySize.height * 0.03f)
+            drawRoundRect(
+                color = Color(0xFF070C15),
+                topLeft = visorTL,
+                size = Size(visorW, visorH),
+                cornerRadius = CornerRadius(visorH * 0.45f, visorH * 0.45f)
+            )
+
+            // Expressive animated eyes & mouth/glyph
+            val eyeSpacing = visorW * 0.24f
+            val eyeY = center.y - visorH * 0.04f
+            val eyeColor = if (state == AssistantState.PAUSED) Color(0xFF67E8F9) else primaryColor
+            val gazeX = if (state == AssistantState.THINKING) glance * visorW * 0.08f else 0f
+
             when (state) {
-                AssistantState.LISTENING, AssistantState.SPEAKING -> {
-                    val barCount = 5
-                    val barWidth = (coreRadius * 0.14f).coerceAtLeast(3f)
-                    val gap = barWidth * 0.9f
-                    val totalWidth = barCount * barWidth + (barCount - 1) * gap
-                    val startX = center.x - totalWidth / 2f
-                    val maxBarHeight = coreRadius * 1.05f
-                    for (i in 0 until barCount) {
-                        val wave = (sin(wavePhase + i * 0.85f) + 1f) * 0.5f
-                        val energy = (0.35f + smoothLevel * 0.65f)
-                        val centerWeight = 1f - kotlin.math.abs(i - 2) * 0.2f
-                        val h = (coreRadius * 0.22f + maxBarHeight * wave * energy * centerWeight)
-                            .coerceIn(coreRadius * 0.18f, maxBarHeight)
-                        drawRoundRect(
-                            brush = Brush.verticalGradient(
-                                colors = listOf(primaryColor, secondaryColor),
-                                startY = center.y - h / 2f,
-                                endY = center.y + h / 2f
-                            ),
-                            topLeft = Offset(startX + i * (barWidth + gap), center.y - h / 2f),
-                            size = Size(barWidth, h),
-                            cornerRadius = CornerRadius(barWidth / 2f, barWidth / 2f)
+                AssistantState.SPEAKING -> {
+                    // Smiling arc eyes + voice-reactive mouth bar
+                    val eyeR = visorW * 0.11f
+                    for (side in listOf(-1f, 1f)) {
+                        val ex = center.x + side * eyeSpacing
+                        drawArc(
+                            color = eyeColor,
+                            startAngle = 200f,
+                            sweepAngle = 140f,
+                            useCenter = false,
+                            topLeft = Offset(ex - eyeR, eyeY - eyeR * 0.45f),
+                            size = Size(eyeR * 2f, eyeR * 1.45f),
+                            style = Stroke(width = (minDim * 0.026f).coerceAtLeast(2.2f), cap = StrokeCap.Round)
                         )
                     }
-                }
-                AssistantState.THINKING, AssistantState.ACTING -> {
-                    // Orbiting neural dots
-                    val orbitR = coreRadius * 0.52f
-                    for (i in 0 until 3) {
-                        val angleRad = Math.toRadians((spinFast + i * 120f).toDouble())
-                        val dotX = center.x + (cos(angleRad) * orbitR).toFloat()
-                        val dotY = center.y + (sin(angleRad) * orbitR).toFloat()
-                        drawCircle(
-                            color = if (i == 0) primaryColor else secondaryColor.copy(alpha = 0.85f),
-                            radius = coreRadius * (0.14f - i * 0.015f),
-                            center = Offset(dotX, dotY)
-                        )
-                    }
-                }
-                AssistantState.AWAITING_APPROVAL -> {
-                    // Exclamation glyph in amber
-                    val barW = coreRadius * 0.16f
+                    val mouthW = visorW * (0.28f + smoothLevel * 0.18f)
+                    val mouthH = (visorH * (0.09f + smoothLevel * 0.22f)).coerceAtLeast(3f)
                     drawRoundRect(
-                        color = AnsuColors.SignalAmber,
-                        topLeft = Offset(center.x - barW / 2f, center.y - coreRadius * 0.46f),
-                        size = Size(barW, coreRadius * 0.58f),
+                        brush = Brush.horizontalGradient(listOf(primaryColor, secondaryColor)),
+                        topLeft = Offset(center.x - mouthW / 2f, center.y + visorH * 0.19f - mouthH / 2f),
+                        size = Size(mouthW, mouthH),
+                        cornerRadius = CornerRadius(mouthH / 2f, mouthH / 2f)
+                    )
+                }
+
+                AssistantState.PAUSED -> {
+                    // Half-closed calm resting eyes + subtle pause bars
+                    val eyeW = visorW * 0.17f
+                    val strokeW = (minDim * 0.024f).coerceAtLeast(2f)
+                    for (side in listOf(-1f, 1f)) {
+                        val ex = center.x + side * eyeSpacing
+                        drawLine(
+                            color = eyeColor.copy(alpha = 0.8f),
+                            start = Offset(ex - eyeW / 2f, eyeY),
+                            end = Offset(ex + eyeW / 2f, eyeY),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                    val barW = (minDim * 0.022f).coerceAtLeast(2f)
+                    val barH = visorH * 0.22f
+                    val gap = barW * 1.3f
+                    drawRoundRect(
+                        color = eyeColor.copy(alpha = 0.85f),
+                        topLeft = Offset(center.x - gap / 2f - barW, center.y + visorH * 0.12f),
+                        size = Size(barW, barH),
                         cornerRadius = CornerRadius(barW / 2f, barW / 2f)
                     )
-                    drawCircle(
-                        color = AnsuColors.SignalAmber,
-                        radius = barW * 0.55f,
-                        center = Offset(center.x, center.y + coreRadius * 0.34f)
+                    drawRoundRect(
+                        color = eyeColor.copy(alpha = 0.85f),
+                        topLeft = Offset(center.x + gap / 2f, center.y + visorH * 0.12f),
+                        size = Size(barW, barH),
+                        cornerRadius = CornerRadius(barW / 2f, barW / 2f)
                     )
                 }
+
                 AssistantState.ERROR -> {
-                    // Minimal cross glyph
-                    val s = coreRadius * 0.30f
-                    val strokeW = (coreRadius * 0.13f).coerceAtLeast(3f)
-                    drawLine(
-                        color = AnsuColors.SignalRose,
-                        start = Offset(center.x - s, center.y - s),
-                        end = Offset(center.x + s, center.y + s),
-                        strokeWidth = strokeW,
-                        cap = StrokeCap.Round
-                    )
-                    drawLine(
-                        color = AnsuColors.SignalRose,
-                        start = Offset(center.x + s, center.y - s),
-                        end = Offset(center.x - s, center.y + s),
-                        strokeWidth = strokeW,
-                        cap = StrokeCap.Round
-                    )
+                    // Expressive X eyes
+                    val s = visorW * 0.085f
+                    val strokeW = (minDim * 0.024f).coerceAtLeast(2.1f)
+                    for (side in listOf(-1f, 1f)) {
+                        val ex = center.x + side * eyeSpacing
+                        drawLine(
+                            color = AnsuColors.SignalRose,
+                            start = Offset(ex - s, eyeY - s),
+                            end = Offset(ex + s, eyeY + s),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = AnsuColors.SignalRose,
+                            start = Offset(ex + s, eyeY - s),
+                            end = Offset(ex - s, eyeY + s),
+                            strokeWidth = strokeW,
+                            cap = StrokeCap.Round
+                        )
+                    }
                 }
-                AssistantState.IDLE -> {
-                    // Breathing neural diamond nucleus
+
+                AssistantState.ACTING -> {
+                    // Determined focused angled eyes + action dot
+                    val eyeW = visorW * 0.18f
+                    val eyeH = visorH * 0.26f * blinkFactor.coerceAtLeast(0.5f)
+                    for (side in listOf(-1f, 1f)) {
+                        val ex = center.x + side * eyeSpacing
+                        val slant = side * eyeH * 0.28f
+                        val path = Path().apply {
+                            moveTo(ex - eyeW / 2f, eyeY - eyeH / 2f - slant * 0.5f)
+                            lineTo(ex + eyeW / 2f, eyeY - eyeH / 2f + slant * 0.5f)
+                            lineTo(ex + eyeW / 2f, eyeY + eyeH / 2f)
+                            lineTo(ex - eyeW / 2f, eyeY + eyeH / 2f)
+                            close()
+                        }
+                        drawPath(path = path, color = eyeColor)
+                    }
                     drawCircle(
-                        brush = Brush.radialGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.9f),
-                                primaryColor.copy(alpha = 0.82f),
-                                secondaryColor.copy(alpha = 0.25f),
-                                Color.Transparent
-                            ),
-                            center = center,
-                            radius = coreRadius * (0.62f + breathe * 0.10f)
-                        ),
-                        radius = coreRadius * (0.62f + breathe * 0.10f),
-                        center = center
+                        color = secondaryColor,
+                        radius = (minDim * 0.026f).coerceAtLeast(2f),
+                        center = Offset(center.x, center.y + visorH * 0.22f)
                     )
                 }
+
+                else -> {
+                    // IDLE, LISTENING, THINKING, AWAITING_APPROVAL: glowing pill eyes with blink & glance
+                    val focusBoost = if (state == AssistantState.LISTENING) 1.16f else 1f
+                    val eyeW = visorW * 0.155f * focusBoost
+                    val eyeH = visorH * (if (state == AssistantState.LISTENING) 0.42f else 0.34f) * blinkFactor
+                    for (side in listOf(-1f, 1f)) {
+                        val ex = center.x + side * eyeSpacing + gazeX
+                        drawRoundRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(Color.White.copy(alpha = 0.92f), eyeColor)
+                            ),
+                            topLeft = Offset(ex - eyeW / 2f, eyeY - eyeH / 2f),
+                            size = Size(eyeW, eyeH.coerceAtLeast(2.5f)),
+                            cornerRadius = CornerRadius(eyeW / 2f, eyeW / 2f)
+                        )
+                    }
+                    if (state == AssistantState.AWAITING_APPROVAL) {
+                        drawCircle(
+                            color = AnsuColors.SignalAmber,
+                            radius = (minDim * 0.028f).coerceAtLeast(2.2f),
+                            center = Offset(center.x, center.y + visorH * 0.22f)
+                        )
+                    } else if (state == AssistantState.IDLE) {
+                        // Subtle friendly smile arc
+                        drawArc(
+                            color = eyeColor.copy(alpha = 0.55f),
+                            startAngle = 20f,
+                            sweepAngle = 140f,
+                            useCenter = false,
+                            topLeft = Offset(center.x - visorW * 0.10f, center.y + visorH * 0.09f),
+                            size = Size(visorW * 0.20f, visorH * 0.16f),
+                            style = Stroke(width = (minDim * 0.015f).coerceAtLeast(1.5f), cap = StrokeCap.Round)
+                        )
+                    }
+                }
+            }
+
+            // Tiny corner sparkles for IDLE / SPEAKING / LISTENING
+            if (state == AssistantState.IDLE || state == AssistantState.LISTENING || state == AssistantState.SPEAKING) {
+                val sparkAlpha = 0.35f + 0.5f * abs(sin(wavePhase * 0.7f))
+                drawCircle(
+                    color = primaryColor.copy(alpha = sparkAlpha),
+                    radius = (minDim * 0.018f).coerceAtLeast(1.5f),
+                    center = Offset(center.x - coreRadius * 0.95f, center.y - coreRadius * 0.72f)
+                )
+                drawCircle(
+                    color = secondaryColor.copy(alpha = sparkAlpha * 0.85f),
+                    radius = (minDim * 0.014f).coerceAtLeast(1.2f),
+                    center = Offset(center.x + coreRadius * 1.0f, center.y - coreRadius * 0.58f)
+                )
             }
         }
     }

@@ -57,6 +57,9 @@ class VoiceEngine(private val context: Context) : VoiceController {
     private var autoListenEnabled: Boolean = false
 
     @Volatile
+    private var isPaused: Boolean = false
+
+    @Volatile
     private var defaultSpeechRate: Float = 1.0f
 
     @Volatile
@@ -98,6 +101,34 @@ class VoiceEngine(private val context: Context) : VoiceController {
         }
     }
 
+    /**
+     * Pauses or resumes voice auto-listen without clearing active callbacks.
+     * When paused, pending retries are cancelled and the mic will never auto-restart.
+     */
+    fun setPaused(paused: Boolean) {
+        isPaused = paused
+        mainScope.launch {
+            if (isReleased) return@launch
+            if (paused) {
+                retryJob?.cancel()
+                retryJob = null
+                if (_isListening.value) {
+                    teardownActiveSession()
+                    _isListening.value = false
+                    _voiceLevel.value = 0f
+                }
+            } else if (
+                autoListenEnabled &&
+                !userStoppedListening &&
+                !_isSpeaking.value &&
+                !_isListening.value &&
+                activeOnResult != null
+            ) {
+                scheduleAutoListenRetry(delayMs = 500L)
+            }
+        }
+    }
+
     fun setSpeechRate(rate: Float) {
         defaultSpeechRate = rate.coerceIn(0.5f, 2.0f)
         mainScope.launch {
@@ -115,7 +146,8 @@ class VoiceEngine(private val context: Context) : VoiceController {
         mainScope.launch {
             if (isReleased) return@launch
 
-            // Barge-in: immediately interrupt active TTS and cancel stale retries/sessions.
+            // Barge-in: immediately interrupt active TTS, unpause, and cancel stale retries/sessions.
+            isPaused = false
             stopSpeakingInternal(resumeAutoListen = false)
             retryJob?.cancel()
             retryJob = null
@@ -231,7 +263,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
     }
 
     private fun beginRecognizerSession() {
-        if (isReleased || userStoppedListening) return
+        if (isReleased || userStoppedListening || isPaused) return
 
         if (!isRecognitionSupported()) {
             _isListening.value = false
@@ -357,7 +389,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
                 _partialTranscript.value = transcript
                 activeOnResult?.invoke(transcript)
                 // If auto-listen is on and TTS hasn't taken over, schedule next capture gently.
-                if (autoListenEnabled && !userStoppedListening && !_isSpeaking.value) {
+                if (autoListenEnabled && !userStoppedListening && !isPaused && !_isSpeaking.value) {
                     scheduleAutoListenRetry(delayMs = 900L)
                 }
             } else {
@@ -381,7 +413,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
     }
 
     private fun handleRecognitionError(errorCode: Int, detail: String?) {
-        if (userStoppedListening || isReleased) return
+        if (userStoppedListening || isReleased || isPaused) return
 
         val isSoftTimeout = errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
             errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
@@ -410,7 +442,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
             activeOnError?.invoke(message)
         }
 
-        if (!autoListenEnabled || isFatal || _isSpeaking.value) {
+        if (!autoListenEnabled || isFatal || _isSpeaking.value || isPaused) {
             return
         }
 
@@ -432,10 +464,11 @@ class VoiceEngine(private val context: Context) : VoiceController {
     }
 
     private fun scheduleAutoListenRetry(delayMs: Long) {
+        if (isPaused || !autoListenEnabled || userStoppedListening || isReleased) return
         retryJob?.cancel()
         retryJob = mainScope.launch {
             delay(delayMs)
-            if (!isReleased && autoListenEnabled && !userStoppedListening && !_isSpeaking.value && !_isListening.value) {
+            if (!isReleased && !isPaused && autoListenEnabled && !userStoppedListening && !_isSpeaking.value && !_isListening.value) {
                 beginRecognizerSession()
             }
         }
@@ -562,7 +595,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
         runCatching { textToSpeech?.stop() }
         stopTtsPulse()
         _isSpeaking.value = false
-        if (resumeAutoListen && autoListenEnabled && !userStoppedListening && !isReleased) {
+        if (resumeAutoListen && autoListenEnabled && !userStoppedListening && !isPaused && !isReleased) {
             scheduleAutoListenRetry(delayMs = 500L)
         }
     }
@@ -599,7 +632,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
             if (activeUtteranceIds.isEmpty()) {
                 _isSpeaking.value = false
                 stopTtsPulse()
-                if (!isReleased && autoListenEnabled && !userStoppedListening && activeOnResult != null) {
+                if (!isReleased && !isPaused && autoListenEnabled && !userStoppedListening && activeOnResult != null) {
                     scheduleAutoListenRetry(delayMs = 650L)
                 }
             }

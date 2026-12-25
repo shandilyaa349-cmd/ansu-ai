@@ -152,12 +152,30 @@ interface ToolHandler {
     suspend fun execute(call: ToolCallRequest): ToolExecutionResult
 }
 
+interface ScreenCaptureProvider {
+    val isCapturing: StateFlow<Boolean>
+    val latestFrameBase64: StateFlow<String?>
+    val lastFrameTimestampMs: StateFlow<Long>
+
+    fun stopCapture()
+}
+
+interface FileManagerController {
+    suspend fun listFiles(relativePath: String = ""): List<WorkspaceFileInfo>
+    suspend fun readFile(relativePath: String): ToolExecutionResult
+    suspend fun writeFile(relativePath: String, content: String): ToolExecutionResult
+    suspend fun deleteFile(relativePath: String): ToolExecutionResult
+    suspend fun createDirectory(relativePath: String): ToolExecutionResult
+    suspend fun searchFiles(query: String): List<WorkspaceFileInfo>
+}
+
 interface AgentOrchestratorApi {
     val state: StateFlow<AssistantState>
     val events: SharedFlow<AgentEvent>
     val steps: StateFlow<List<AgentStep>>
     val pendingApproval: StateFlow<ApprovalRequest?>
     val isRunning: StateFlow<Boolean>
+    val isPaused: StateFlow<Boolean>
 
     suspend fun submitUserMessage(
         text: String,
@@ -165,6 +183,9 @@ interface AgentOrchestratorApi {
         fromVoice: Boolean = false
     )
     fun resolveApproval(callId: String, approved: Boolean)
+    fun pauseTask()
+    fun resumeTask()
+    fun injectCorrection(feedback: String)
     fun cancelCurrentTask()
     fun clearSteps()
 }

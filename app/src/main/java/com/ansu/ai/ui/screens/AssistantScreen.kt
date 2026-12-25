@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PictureInPictureAlt
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Schedule
@@ -135,6 +136,7 @@ private val quickActions = listOf(
 fun AssistantScreen(
     container: AppContainer,
     onRequestMicPermission: () -> Unit,
+    onRequestScreenCapture: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -143,6 +145,7 @@ fun AssistantScreen(
     val settings by container.settingsStore.settings.collectAsState()
     val orchestratorState by container.orchestrator.state.collectAsState()
     val isRunning by container.orchestrator.isRunning.collectAsState()
+    val isPaused by container.orchestrator.isPaused.collectAsState()
     val steps by container.orchestrator.steps.collectAsState()
     val pendingApproval by container.orchestrator.pendingApproval.collectAsState()
     val messages by container.memoryRepository.observeMessages("default").collectAsState(initial = emptyList())
@@ -153,11 +156,13 @@ fun AssistantScreen(
     val voiceLevel by container.voiceEngine.amplitudeFlow.collectAsState()
 
     val isOverlayVisible by OverlayBridge.isOverlayVisible.collectAsState()
+    val isCapturing by container.screenCaptureProvider.isCapturing.collectAsState()
     val attachScreen by container.attachScreenNext.collectAsState()
     val permissionStatus by container.permissionStatus.collectAsState()
 
     val effectiveState = when {
         pendingApproval != null -> AssistantState.AWAITING_APPROVAL
+        isPaused -> AssistantState.PAUSED
         isListening -> AssistantState.LISTENING
         isSpeaking -> AssistantState.SPEAKING
         else -> orchestratorState
@@ -274,38 +279,72 @@ fun AssistantScreen(
                                 }
                             }
 
-                            // Floating overlay toggle chip
+                            // Prominent Open Assistant (floating character) chip
                             Surface(
                                 onClick = {
                                     if (isOverlayVisible) {
                                         container.stopOverlay()
                                     } else {
-                                        val ok = container.startOverlay()
-                                        if (!ok) container.selectTab(MainTab.SETUP)
+                                        container.openAssistant()
                                     }
                                 },
                                 shape = RoundedCornerShape(50),
-                                color = if (isOverlayVisible) AnsuColors.ElectricCyanDim else AnsuColors.ObsidianElevated,
+                                color = if (isOverlayVisible) AnsuColors.ElectricCyan else AnsuColors.ElectricCyanDim,
+                                border = BorderStroke(1.dp, AnsuColors.CyanBorder)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(
+                                        Icons.Rounded.PictureInPictureAlt,
+                                        contentDescription = null,
+                                        tint = if (isOverlayVisible) Color(0xFF04141A) else AnsuColors.ElectricCyan,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = if (isOverlayVisible) "ASSISTANT ON" else "OPEN ASSISTANT",
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (isOverlayVisible) Color(0xFF04141A) else AnsuColors.ElectricCyan,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    )
+                                }
+                            }
+
+                            // Live Screen Watch pill
+                            val watchLive = isCapturing || settings.continuousScreenWatch
+                            Surface(
+                                onClick = {
+                                    if (isCapturing) {
+                                        container.stopScreenCapture()
+                                    } else {
+                                        onRequestScreenCapture()
+                                    }
+                                },
+                                shape = RoundedCornerShape(50),
+                                color = if (isCapturing) AnsuColors.SignalMintDim else AnsuColors.ObsidianElevated,
                                 border = BorderStroke(
                                     1.dp,
-                                    if (isOverlayVisible) AnsuColors.CyanBorder else AnsuColors.SubtleBorder
+                                    if (isCapturing) AnsuColors.SignalMint.copy(alpha = 0.65f) else AnsuColors.SubtleBorder
                                 )
                             ) {
                                 Row(
                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.PictureInPictureAlt,
-                                        contentDescription = null,
-                                        tint = if (isOverlayVisible) AnsuColors.ElectricCyan else AnsuColors.TextSecondary,
-                                        modifier = Modifier.size(12.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .size(6.dp)
+                                            .clip(CircleShape)
+                                            .background(if (isCapturing) AnsuColors.SignalMint else if (watchLive) AnsuColors.ElectricCyan else AnsuColors.TextMuted)
                                     )
-                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Spacer(modifier = Modifier.width(5.dp))
                                     Text(
-                                        text = if (isOverlayVisible) "ORB ON" else "ORB OFF",
+                                        text = if (isCapturing) "WATCH LIVE" else "LIVE VISION",
                                         style = MaterialTheme.typography.labelSmall.copy(
-                                            color = if (isOverlayVisible) AnsuColors.ElectricCyan else AnsuColors.TextSecondary
+                                            color = if (isCapturing) AnsuColors.SignalMint else AnsuColors.TextSecondary
                                         )
                                     )
                                 }
@@ -507,6 +546,93 @@ fun AssistantScreen(
             }
         }
 
+        // Live Pause / Resume + Stop action strip while active or paused
+        AnimatedVisibility(
+            visible = isRunning || isPaused,
+            enter = fadeIn() + expandVertically(),
+            exit = fadeOut() + shrinkVertically()
+        ) {
+            Surface(
+                color = if (isPaused) Color(0xFF10202C) else Color(0xFF0E1B2A),
+                border = BorderStroke(
+                    1.dp,
+                    if (isPaused) Color(0xFF67E8F9).copy(alpha = 0.5f) else AnsuColors.CyanBorder
+                ),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(if (isPaused) Color(0xFF67E8F9) else AnsuColors.ElectricCyan)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isPaused) "Task paused — type or Resume" else "Working live — type to steer",
+                            style = MaterialTheme.typography.labelMedium.copy(
+                                color = if (isPaused) Color(0xFF67E8F9) else AnsuColors.TextPrimary
+                            ),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        OutlinedButton(
+                            onClick = {
+                                if (isPaused) container.orchestrator.resumeTask()
+                                else container.orchestrator.pauseTask()
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            border = BorderStroke(1.dp, AnsuColors.CyanBorder)
+                        ) {
+                            Icon(
+                                if (isPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                                contentDescription = null,
+                                tint = AnsuColors.ElectricCyan,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                if (isPaused) "Resume" else "Pause",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.ElectricCyan)
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                container.voiceEngine.stopSpeaking()
+                                container.orchestrator.cancelCurrentTask()
+                            },
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            border = BorderStroke(1.dp, AnsuColors.SignalRose.copy(alpha = 0.6f))
+                        ) {
+                            Icon(
+                                Icons.Rounded.Stop,
+                                contentDescription = null,
+                                tint = AnsuColors.SignalRose,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(3.dp))
+                            Text(
+                                "Stop",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.SignalRose)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
         // Bottom composer bar
         Surface(
             color = AnsuColors.ObsidianSurface,
@@ -526,8 +652,12 @@ fun AssistantScreen(
                     modifier = Modifier.weight(1f),
                     placeholder = {
                         Text(
-                            text = if (isListening) "Listening..." else "Ask Ansu to do anything…",
-                            color = AnsuColors.TextMuted,
+                            text = when {
+                                isRunning || isPaused -> "Correct or redirect Ansu live..."
+                                isListening -> "Listening..."
+                                else -> "Ask Ansu to do anything…"
+                            },
+                            color = if (isRunning || isPaused) AnsuColors.ElectricCyan.copy(alpha = 0.8f) else AnsuColors.TextMuted,
                             style = MaterialTheme.typography.bodyMedium
                         )
                     },

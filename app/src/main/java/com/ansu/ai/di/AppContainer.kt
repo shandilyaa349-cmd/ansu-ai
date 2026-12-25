@@ -5,11 +5,13 @@ import android.content.Intent
 import com.ansu.ai.AnsuApp
 import com.ansu.ai.MainActivity
 import com.ansu.ai.accessibility.AnsuAccessibilityService
+import com.ansu.ai.accessibility.ScreenControllerHolder
 import com.ansu.ai.agent.llm.MultiProviderLlmClient
 import com.ansu.ai.agent.orchestrator.AgentOrchestrator
 import com.ansu.ai.agent.safety.SafetyGuardian
 import com.ansu.ai.agent.tools.ToolRegistry
 import com.ansu.ai.browser.AgentBrowserEngine
+import com.ansu.ai.capture.ScreenCaptureService
 import com.ansu.ai.core.model.AgentEvent
 import com.ansu.ai.core.model.AnnotationKind
 import com.ansu.ai.core.model.AssistantState
@@ -17,10 +19,12 @@ import com.ansu.ai.core.model.MainTab
 import com.ansu.ai.core.model.OverlayAnnotation
 import com.ansu.ai.core.model.OverlayController
 import com.ansu.ai.core.model.PermissionStatus
+import com.ansu.ai.core.model.ScreenCaptureProvider
 import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.settings.SettingsStore
 import com.ansu.ai.data.db.AnsuDatabase
 import com.ansu.ai.data.repository.MemoryRepositoryImpl
+import com.ansu.ai.files.FileManagerEngine
 import com.ansu.ai.overlay.FloatingAssistantService
 import com.ansu.ai.overlay.OverlayBridge
 import com.ansu.ai.phone.PermissionChecker
@@ -59,6 +63,7 @@ class AppContainer(context: Context) {
     val memoryRepository: MemoryRepositoryImpl = MemoryRepositoryImpl(database)
 
     val screenController: ScreenController = AnsuAccessibilityService.controller
+    val screenCaptureProvider: ScreenCaptureProvider = ScreenCaptureService.holder
     val phoneExecutor: PhoneToolsExecutor = PhoneToolsExecutor(appContext)
     val permissionChecker: PermissionChecker = PermissionChecker(appContext)
 
@@ -67,6 +72,7 @@ class AppContainer(context: Context) {
 
     val browserEngine: AgentBrowserEngine = AgentBrowserEngine(appContext)
     val codeStudioEngine: CodeStudioEngine = CodeStudioEngine(appContext)
+    val fileManagerEngine: FileManagerEngine = FileManagerEngine(appContext)
 
     val llmClient: MultiProviderLlmClient = MultiProviderLlmClient(settingsStore)
     val safetyGuardian: SafetyGuardian = SafetyGuardian()
@@ -93,7 +99,14 @@ class AppContainer(context: Context) {
         codeStudioController = codeStudioEngine,
         memoryRepository = memoryRepository,
         overlayController = overlayController,
-        onEvent = { event -> handleToolEvent(event) }
+        onEvent = { event -> handleToolEvent(event) },
+        fileManagerController = fileManagerEngine,
+        screenCaptureProvider = screenCaptureProvider,
+        onActionSpeedChanged = { speed ->
+            val clamped = speed.coerceIn(0.5f, 2.0f)
+            settingsStore.update { it.copy(actionSpeed = clamped) }
+            ScreenControllerHolder.setActionSpeed(clamped)
+        }
     )
 
     val orchestrator: AgentOrchestrator = AgentOrchestrator(
@@ -105,6 +118,7 @@ class AppContainer(context: Context) {
         voiceController = voiceEngine,
         overlayController = overlayController,
         screenController = screenController,
+        screenCaptureProvider = screenCaptureProvider,
         autoMemoryExtractor = { text -> memoryRepository.extractAndSaveMemories(text) }
     )
 
@@ -118,17 +132,34 @@ class AppContainer(context: Context) {
     }
 
     private fun handleToolEvent(event: AgentEvent) {
-        if (event is AgentEvent.NavigateTab) {
-            _selectedTab.value = event.tab
+        when (event) {
+            is AgentEvent.NavigateTab -> _selectedTab.value = event.tab
+            is AgentEvent.AnnotationStyleChanged -> applyAnnotationStyle(event)
+            else -> Unit
         }
         _events.tryEmit(event)
+    }
+
+    private fun applyAnnotationStyle(event: AgentEvent.AnnotationStyleChanged) {
+        settingsStore.update { current ->
+            current.copy(
+                annotationTextColor = event.textColor ?: current.annotationTextColor,
+                annotationBgColor = event.bgColor ?: current.annotationBgColor,
+                annotationAccentColor = event.accentColor ?: current.annotationAccentColor
+            )
+        }
+        OverlayBridge.updateAnnotationStyle(
+            textColor = event.textColor,
+            bgColor = event.bgColor,
+            accentColor = event.accentColor
+        )
     }
 
     private fun wireOverlayCallbacks() {
         OverlayBridge.onOrbTap = {
             scope.launch {
-                if (OverlayBridge.isPaused.value) {
-                    notifyUser("Floating orb is paused. Resume it from the notification.")
+                if (OverlayBridge.isPaused.value || orchestrator.isPaused.value) {
+                    OverlayBridge.showOverlayMessage("Paused — tap Resume in notification or command bar")
                     return@launch
                 }
                 toggleVoiceInteraction()
@@ -139,6 +170,14 @@ class AppContainer(context: Context) {
             submitPrompt(submitted, fromVoice = false)
         }
 
+        OverlayBridge.onCorrectSubmit = { feedback ->
+            val clean = feedback.trim()
+            if (clean.isNotEmpty()) {
+                orchestrator.injectCorrection(clean)
+                OverlayBridge.showOverlayMessage("Steering: ${clean.take(60)}")
+            }
+        }
+
         OverlayBridge.onApprovalDecision = { callId, approved ->
             orchestrator.resolveApproval(callId, approved)
         }
@@ -147,6 +186,7 @@ class AppContainer(context: Context) {
             voiceEngine.stopListening()
             voiceEngine.stopSpeaking()
             orchestrator.cancelCurrentTask()
+            stopScreenCapture()
             OverlayBridge.updateState(AssistantState.IDLE, "Stopped")
         }
 
@@ -160,12 +200,17 @@ class AppContainer(context: Context) {
         }
 
         OverlayBridge.onPauseToggled = { paused ->
+            voiceEngine.setPaused(paused)
             if (paused) {
                 voiceEngine.stopListening()
                 voiceEngine.stopSpeaking()
-                OverlayBridge.updateState(AssistantState.IDLE, "Paused")
+                orchestrator.pauseTask()
+                OverlayBridge.updateState(AssistantState.PAUSED, "Paused — tap Resume to continue")
             } else {
-                OverlayBridge.updateState(AssistantState.IDLE, "Ready")
+                orchestrator.resumeTask()
+                if (!orchestrator.isRunning.value) {
+                    OverlayBridge.updateState(AssistantState.IDLE, "Ready")
+                }
             }
         }
     }
@@ -199,6 +244,9 @@ class AppContainer(context: Context) {
                     AgentEvent.AnnotationCleared -> {
                         overlayController.clearAnnotations()
                     }
+                    is AgentEvent.AnnotationStyleChanged -> {
+                        applyAnnotationStyle(event)
+                    }
                     is AgentEvent.NavigateTab -> {
                         _selectedTab.value = event.tab
                     }
@@ -217,6 +265,14 @@ class AppContainer(context: Context) {
             }
         }
 
+        // Mirror orchestrator pause state onto OverlayBridge & VoiceEngine without callback loops.
+        scope.launch {
+            orchestrator.isPaused.collect { paused ->
+                voiceEngine.setPaused(paused)
+                OverlayBridge.setPausedFromOrchestrator(paused)
+            }
+        }
+
         // Keep OverlayBridge approval mirrored with SafetyGuardian.pendingApproval.
         scope.launch {
             orchestrator.pendingApproval.collect { request ->
@@ -232,7 +288,14 @@ class AppContainer(context: Context) {
             }
         }
 
-        // Mirror voice amplitude onto Floating Orb.
+        // Refresh PermissionStatus whenever live MediaProjection capture starts or stops.
+        scope.launch {
+            screenCaptureProvider.isCapturing.collect {
+                refreshPermissions()
+            }
+        }
+
+        // Mirror voice amplitude onto Floating Companion.
         scope.launch {
             voiceEngine.amplitudeFlow.collect { level ->
                 OverlayBridge.updateVoiceLevel(level)
@@ -242,11 +305,11 @@ class AppContainer(context: Context) {
         // Reflect voice listening / speaking states when orchestrator is idle.
         scope.launch {
             voiceEngine.isListening.collect { listening ->
-                if (listening && !orchestrator.isRunning.value) {
+                if (listening && !orchestrator.isRunning.value && !orchestrator.isPaused.value) {
                     OverlayBridge.updateState(AssistantState.LISTENING, "Listening...")
                 } else if (!listening && !voiceEngine.isSpeaking.value &&
                     OverlayBridge.assistantState.value == AssistantState.LISTENING &&
-                    !orchestrator.isRunning.value
+                    !orchestrator.isRunning.value && !orchestrator.isPaused.value
                 ) {
                     OverlayBridge.updateState(AssistantState.IDLE, null)
                 }
@@ -255,11 +318,11 @@ class AppContainer(context: Context) {
 
         scope.launch {
             voiceEngine.isSpeaking.collect { speaking ->
-                if (speaking && !orchestrator.isRunning.value) {
+                if (speaking && !orchestrator.isRunning.value && !orchestrator.isPaused.value) {
                     OverlayBridge.updateState(AssistantState.SPEAKING, "Speaking...")
                 } else if (!speaking && !voiceEngine.isListening.value &&
                     OverlayBridge.assistantState.value == AssistantState.SPEAKING &&
-                    !orchestrator.isRunning.value
+                    !orchestrator.isRunning.value && !orchestrator.isPaused.value
                 ) {
                     OverlayBridge.updateState(AssistantState.IDLE, null)
                 }
@@ -275,11 +338,18 @@ class AppContainer(context: Context) {
             }
         }
 
-        // Apply live voice settings updates.
+        // Apply live voice, gesture speed, annotation style, and screen-watch interval settings.
         scope.launch {
             settingsStore.settings.collect { current ->
                 voiceEngine.setAutoListen(current.autoListen && current.voiceEnabled)
                 voiceEngine.setSpeechRate(current.speechRate)
+                ScreenControllerHolder.setActionSpeed(current.actionSpeed)
+                ScreenCaptureService.updateInterval(current.screenWatchIntervalMs)
+                OverlayBridge.updateAnnotationStyle(
+                    textColor = current.annotationTextColor,
+                    bgColor = current.annotationBgColor,
+                    accentColor = current.annotationAccentColor
+                )
             }
         }
     }
@@ -292,12 +362,33 @@ class AppContainer(context: Context) {
         _attachScreenNext.value = enabled
     }
 
+    fun openAssistant() {
+        val started = startOverlay()
+        if (!started) {
+            _selectedTab.value = MainTab.SETUP
+        } else {
+            OverlayBridge.showOverlayMessage("Ansu is ready! Tap me to talk.")
+        }
+    }
+
+    fun startScreenCapture(resultCode: Int, data: Intent): Boolean {
+        val interval = settingsStore.current().screenWatchIntervalMs
+        val started = ScreenCaptureService.start(appContext, resultCode, data, interval)
+        refreshPermissions()
+        return started
+    }
+
+    fun stopScreenCapture() {
+        ScreenCaptureService.stop(appContext)
+        refreshPermissions()
+    }
+
     fun toggleVoiceInteraction() {
         val currentState = orchestrator.state.value
         when {
             voiceEngine.isListening.value -> {
                 voiceEngine.stopListening()
-                if (!orchestrator.isRunning.value) {
+                if (!orchestrator.isRunning.value && !orchestrator.isPaused.value) {
                     OverlayBridge.updateState(AssistantState.IDLE, null)
                 }
             }
@@ -348,6 +439,15 @@ class AppContainer(context: Context) {
             _selectedTab.value = MainTab.ASSISTANT
         }
         _attachScreenNext.value = false
+
+        // Live mid-task steering / correction when Ansu is already working or paused.
+        if (orchestrator.isRunning.value || orchestrator.isPaused.value) {
+            orchestrator.injectCorrection(clean)
+            OverlayBridge.showOverlayMessage("Got it — adjusting: ${clean.take(60)}")
+            notifyUser("Sent live correction to Ansu.")
+            return
+        }
+
         scope.launch(Dispatchers.IO) {
             if (attachScreen) {
                 orchestrator.submitCommand(
@@ -375,7 +475,7 @@ class AppContainer(context: Context) {
         val started = FloatingAssistantService.start(appContext)
         refreshPermissions()
         if (!started) {
-            notifyUser("Grant 'Display over other apps' permission to launch the floating orb.")
+            notifyUser("Grant 'Display over other apps' permission to launch the floating assistant.")
         }
         return started
     }
@@ -390,6 +490,7 @@ class AppContainer(context: Context) {
         val cx = metrics.widthPixels * 0.5f
         val cy = metrics.heightPixels * 0.42f
         val radius = 84f * metrics.density
+        val accent = settingsStore.current().annotationAccentColor
         val annotations = listOf(
             OverlayAnnotation(
                 id = "test_circle_${UUID.randomUUID().toString().take(6)}",
@@ -399,8 +500,19 @@ class AppContainer(context: Context) {
                 width = radius * 2f,
                 height = radius * 2f,
                 label = "Ansu Live Vision",
-                colorHex = "#00E5FF",
+                colorHex = accent,
                 durationMs = 3000L
+            ),
+            OverlayAnnotation(
+                id = "test_cursor_${UUID.randomUUID().toString().take(6)}",
+                kind = AnnotationKind.CURSOR,
+                x = cx,
+                y = cy,
+                x2 = cx - radius * 0.9f,
+                y2 = cy + radius * 0.8f,
+                label = "AI Pointer",
+                colorHex = accent,
+                durationMs = 2600L
             ),
             OverlayAnnotation(
                 id = "test_label_${UUID.randomUUID().toString().take(6)}",
@@ -408,7 +520,7 @@ class AppContainer(context: Context) {
                 x = cx,
                 y = cy + radius + (24f * metrics.density),
                 label = "Skydive annotation active",
-                colorHex = "#8B5CF6",
+                colorHex = accent,
                 durationMs = 3000L
             )
         )
@@ -420,7 +532,7 @@ class AppContainer(context: Context) {
             FloatingAssistantService.start(appContext)
         }
         overlayController.showAnnotations(annotations)
-        notifyUser("Showing sample screen annotation.")
+        notifyUser("Showing sample screen annotation & AI cursor.")
     }
 
     fun notifyUser(message: String) {
@@ -428,12 +540,12 @@ class AppContainer(context: Context) {
     }
 
     /**
-     * Releases voice resources when the Activity finishes permanently.
-     * Deliberately does NOT stop [FloatingAssistantService] so the floating orb keeps running.
+     * Releases voice resources when the Activity finishes permanently and no overlay is active.
      */
     fun shutdown() {
         voiceEngine.shutdown()
         orchestrator.cancelCurrentTask()
+        stopScreenCapture()
         scope.cancel()
         if (cached === this) {
             cached = null

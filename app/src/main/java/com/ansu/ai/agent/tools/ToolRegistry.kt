@@ -5,6 +5,7 @@ import com.ansu.ai.core.model.AgentRole
 import com.ansu.ai.core.model.AnnotationKind
 import com.ansu.ai.core.model.BrowserController
 import com.ansu.ai.core.model.CodeStudioController
+import com.ansu.ai.core.model.FileManagerController
 import com.ansu.ai.core.model.MainTab
 import com.ansu.ai.core.model.MemoryItem
 import com.ansu.ai.core.model.MemoryRepository
@@ -12,11 +13,13 @@ import com.ansu.ai.core.model.OverlayAnnotation
 import com.ansu.ai.core.model.OverlayController
 import com.ansu.ai.core.model.PhoneExecutor
 import com.ansu.ai.core.model.RiskLevel
+import com.ansu.ai.core.model.ScreenCaptureProvider
 import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.model.ToolCallRequest
 import com.ansu.ai.core.model.ToolDefinition
 import com.ansu.ai.core.model.ToolExecutionResult
 import com.ansu.ai.core.model.ToolHandler
+import com.ansu.ai.core.model.UiNodeInfo
 import com.ansu.ai.core.model.WorkflowMacro
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.first
@@ -35,10 +38,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Central registry and dispatcher for Ansu AI's typed tools across every agent role:
- * `SCREEN`, `PHONE`, `BROWSER`, `CODER`, `MEMORY`, `OVERLAY` (under `SCREEN`/`ORCHESTRATOR`),
- * and `ORCHESTRATOR`.
+ * `SCREEN`, `PHONE`, `BROWSER`, `CODER`, `MEMORY`, `FILES`, and `ORCHESTRATOR`.
  *
- * Registers 52 real tools by default and supports registering custom [ToolHandler]s.
+ * Registers 60 real tools by default and supports registering custom [ToolHandler]s.
  */
 class ToolRegistry(
     private val screenController: ScreenController? = null,
@@ -48,9 +50,14 @@ class ToolRegistry(
     private val memoryRepository: MemoryRepository? = null,
     private val overlayController: OverlayController? = null,
     private val onEvent: ((AgentEvent) -> Unit)? = null,
-    registerDefaults: Boolean = true
+    registerDefaults: Boolean = true,
+    private val fileManagerController: FileManagerController? = null,
+    private val screenCaptureProvider: ScreenCaptureProvider? = null,
+    private val onActionSpeedChanged: ((Float) -> Unit)? = null
 ) {
     private val handlers = CopyOnWriteArrayList<ToolHandler>()
+    @Volatile
+    private var lastSnapshotNodes: List<UiNodeInfo> = emptyList()
     private val json = Json {
         ignoreUnknownKeys = true
         isLenient = true
@@ -64,6 +71,7 @@ class ToolRegistry(
             register(BrowserToolHandler())
             register(CoderToolHandler())
             register(MemoryToolHandler())
+            register(FileToolHandler())
         }
     }
 
@@ -178,8 +186,15 @@ class ToolRegistry(
             return when (call.toolName) {
                 "read_screen" -> {
                     val includeShot = args.boolVal("include_screenshot") ?: false
-                    val snap = sc.captureSnapshot(includeScreenshot = includeShot)
+                    val liveCapture = screenCaptureProvider
+                    val freshLiveFrame = if (includeShot && liveCapture != null && liveCapture.isCapturing.value) {
+                        val age = System.currentTimeMillis() - liveCapture.lastFrameTimestampMs.value
+                        if (age in 0..5000L) liveCapture.latestFrameBase64.value else null
+                    } else null
+
+                    val snap = sc.captureSnapshot(includeScreenshot = includeShot && freshLiveFrame == null)
                         ?: return fail(call, "Could not capture the current screen.")
+                    lastSnapshotNodes = snap.nodes
                     val summary = snap.summary.ifBlank {
                         buildString {
                             append("App: ${snap.packageName.ifBlank { "unknown" }}")
@@ -192,15 +207,15 @@ class ToolRegistry(
                             }
                         }
                     }
+                    val hasShot = !freshLiveFrame.isNullOrBlank() || !snap.screenshotBase64.isNullOrBlank()
                     ok(
                         call,
                         output = summary,
                         artifacts = buildMap {
                             put("package", snap.packageName)
                             put("nodeCount", snap.nodes.size.toString())
-                            if (!snap.screenshotBase64.isNullOrBlank()) {
-                                put("hasScreenshot", "true")
-                            }
+                            if (hasShot) put("hasScreenshot", "true")
+                            if (!freshLiveFrame.isNullOrBlank()) put("liveFrame", "true")
                         }
                     )
                 }
@@ -208,7 +223,7 @@ class ToolRegistry(
                 "tap" -> {
                     val x = args.floatVal("x") ?: return fail(call, "Missing 'x' coordinate.")
                     val y = args.floatVal("y") ?: return fail(call, "Missing 'y' coordinate.")
-                    showRipple(x, y, "Tap")
+                    showCursorAndRipple(x, y, "Tap")
                     if (sc.tapAt(x, y)) ok(call, "Tapped at ($x, $y).")
                     else fail(call, "Failed to tap at ($x, $y).")
                 }
@@ -217,7 +232,7 @@ class ToolRegistry(
                     val x = args.floatVal("x") ?: return fail(call, "Missing 'x' coordinate.")
                     val y = args.floatVal("y") ?: return fail(call, "Missing 'y' coordinate.")
                     val duration = args.intVal("duration_ms")?.toLong()?.coerceIn(200L, 3000L) ?: 650L
-                    showRipple(x, y, "Long press")
+                    showCursorAndRipple(x, y, "Hold")
                     if (sc.longPressAt(x, y, duration)) ok(call, "Long-pressed at ($x, $y) for ${duration}ms.")
                     else fail(call, "Failed to long-press at ($x, $y).")
                 }
@@ -228,6 +243,7 @@ class ToolRegistry(
                     val x2 = args.floatVal("x2") ?: return fail(call, "Missing 'x2'.")
                     val y2 = args.floatVal("y2") ?: return fail(call, "Missing 'y2'.")
                     val duration = args.intVal("duration_ms")?.toLong()?.coerceIn(100L, 2500L) ?: 350L
+                    showCursorAndRipple(x1, y1, "Swipe", x2 = x2, y2 = y2)
                     if (sc.swipe(x1, y1, x2, y2, duration)) ok(call, "Swiped from ($x1,$y1) to ($x2,$y2).")
                     else fail(call, "Failed to perform swipe gesture.")
                 }
@@ -250,7 +266,7 @@ class ToolRegistry(
                             it.contentDescription.equals(query, ignoreCase = true)
                     } ?: matches.firstOrNull { it.isClickable } ?: matches.first()
 
-                    showRipple(target.centerX, target.centerY, query)
+                    showCursorAndRipple(target.centerX, target.centerY, query)
                     val tapped = sc.tapNode(target.index) || sc.tapAt(target.centerX, target.centerY)
                     if (tapped) ok(call, "Clicked '${target.text.ifBlank { target.contentDescription.ifBlank { query } }}'.")
                     else fail(call, "Found '$query' but failed to click it.")
@@ -258,6 +274,15 @@ class ToolRegistry(
 
                 "click_node" -> {
                     val index = args.intVal("index") ?: return fail(call, "Missing 'index'.")
+                    val cachedNode = lastSnapshotNodes.firstOrNull { it.index == index }
+                        ?: sc.currentSnapshot.value?.nodes?.firstOrNull { it.index == index }
+                    if (cachedNode != null && (cachedNode.centerX > 0f || cachedNode.centerY > 0f)) {
+                        showCursorAndRipple(
+                            cachedNode.centerX,
+                            cachedNode.centerY,
+                            cachedNode.text.ifBlank { cachedNode.contentDescription.ifBlank { "Node $index" } }
+                        )
+                    }
                     if (sc.tapNode(index)) ok(call, "Clicked node [$index].")
                     else fail(call, "Failed to click node [$index].")
                 }
@@ -291,29 +316,90 @@ class ToolRegistry(
         ): ToolExecutionResult = if (sc.performGlobalAction(action)) ok(call, successMsg)
         else fail(call, "Failed to perform global action '$action'.")
 
-        private fun showRipple(x: Float, y: Float, label: String) {
-            val ov = overlayController ?: return
-            if (!ov.isOverlayRunning.value) return
-            val ann = OverlayAnnotation(
-                id = "rip_${UUID.randomUUID().toString().take(8)}",
-                kind = AnnotationKind.RIPPLE,
-                x = x,
-                y = y,
-                label = label.take(24),
-                durationMs = 1200L
+        private fun showCursorAndRipple(
+            x: Float,
+            y: Float,
+            label: String,
+            x2: Float = 0f,
+            y2: Float = 0f
+        ) {
+            val tag = UUID.randomUUID().toString().take(8)
+            val shortLabel = label.take(24)
+            val annotations = listOf(
+                OverlayAnnotation(
+                    id = "cur_$tag",
+                    kind = AnnotationKind.CURSOR,
+                    x = x,
+                    y = y,
+                    x2 = x2,
+                    y2 = y2,
+                    label = shortLabel,
+                    durationMs = 1100L
+                ),
+                OverlayAnnotation(
+                    id = "rip_$tag",
+                    kind = AnnotationKind.RIPPLE,
+                    x = x,
+                    y = y,
+                    label = shortLabel,
+                    durationMs = 1000L
+                )
             )
-            ov.showAnnotations(listOf(ann))
+            onEvent?.invoke(AgentEvent.AnnotationRequested(annotations))
+            val ov = overlayController
+            if (ov != null && ov.isOverlayRunning.value) {
+                ov.showAnnotations(annotations)
+            }
         }
     }
 
     // -------------------------------------------------------------------------
-    // OVERLAY / annotation tools (3)
+    // OVERLAY / annotation & orchestrator config tools (5)
     // -------------------------------------------------------------------------
     private inner class OverlayToolHandler : BaseHandler(OVERLAY_DEFINITIONS) {
         override suspend fun execute(call: ToolCallRequest): ToolExecutionResult {
+            val args = parseArgs(call.argsJson)
+
+            // Config tools work even when the floating overlay is not currently running.
+            when (call.toolName) {
+                "configure_annotations" -> {
+                    val textColor = args.str("text_color")?.trim()?.ifBlank { null }
+                    val bgColor = args.str("bg_color")?.trim()?.ifBlank { null }
+                    val accentColor = args.str("accent_color")?.trim()?.ifBlank { null }
+                    if (textColor == null && bgColor == null && accentColor == null) {
+                        return fail(call, "Specify at least one of 'text_color', 'bg_color', or 'accent_color'.")
+                    }
+                    onEvent?.invoke(
+                        AgentEvent.AnnotationStyleChanged(
+                            textColor = textColor,
+                            bgColor = bgColor,
+                            accentColor = accentColor
+                        )
+                    )
+                    val artifacts = buildMap {
+                        textColor?.let { put("text_color", it) }
+                        bgColor?.let { put("bg_color", it) }
+                        accentColor?.let { put("accent_color", it) }
+                    }
+                    return ok(call, "Updated annotation style: ${artifacts.entries.joinToString { "${it.key}=${it.value}" }}.", artifacts)
+                }
+
+                "set_action_speed" -> {
+                    val raw = args.floatVal("speed")
+                        ?: return fail(call, "Missing 'speed' number (0.5 to 2.0).")
+                    val clamped = raw.coerceIn(0.5f, 2.0f)
+                    onActionSpeedChanged?.invoke(clamped)
+                    val formatted = "%.1f".format(clamped)
+                    return ok(
+                        call,
+                        "Set action speed to ${formatted}x.",
+                        mapOf("action_speed" to clamped.toString())
+                    )
+                }
+            }
+
             val ov = overlayController
                 ?: return fail(call, "Overlay controller is not available.")
-            val args = parseArgs(call.argsJson)
 
             return when (call.toolName) {
                 "annotate_screen" -> {
@@ -741,6 +827,75 @@ class ToolRegistry(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // FILES / workspace tools (6)
+    // -------------------------------------------------------------------------
+    private inner class FileToolHandler : BaseHandler(FILE_DEFINITIONS) {
+        override suspend fun execute(call: ToolCallRequest): ToolExecutionResult {
+            val fm = fileManagerController ?: return fail(call, "File manager is not available.")
+            val args = parseArgs(call.argsJson)
+
+            return when (call.toolName) {
+                "file_list" -> {
+                    val path = args.str("path").orEmpty().trim()
+                    val files = fm.listFiles(path)
+                    if (files.isEmpty()) {
+                        ok(call, if (path.isBlank()) "Workspace is empty." else "Folder '$path' is empty.")
+                    } else {
+                        val lines = files.take(60).joinToString("\n") { f ->
+                            val marker = if (f.isDirectory) "[DIR] " else ""
+                            val size = if (f.isDirectory) "" else " (${f.sizeBytes} B)"
+                            "- $marker${f.path}$size"
+                        }
+                        ok(call, "Files (${files.size}):\n$lines")
+                    }
+                }
+
+                "file_read" -> {
+                    val path = args.str("path")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing file 'path'.")
+                    fm.readFile(path)
+                }
+
+                "file_write" -> {
+                    val path = args.str("path")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing file 'path'.")
+                    val content = args.str("content") ?: return fail(call, "Missing file 'content'.")
+                    fm.writeFile(path, content)
+                }
+
+                "file_delete" -> {
+                    val path = args.str("path")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing file 'path'.")
+                    fm.deleteFile(path)
+                }
+
+                "file_mkdir" -> {
+                    val path = args.str("path")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing folder 'path'.")
+                    fm.createDirectory(path)
+                }
+
+                "file_search" -> {
+                    val query = args.str("query")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing search 'query'.")
+                    val matches = fm.searchFiles(query)
+                    if (matches.isEmpty()) {
+                        ok(call, "No workspace files matched '$query'.")
+                    } else {
+                        val lines = matches.take(50).joinToString("\n") { f ->
+                            val marker = if (f.isDirectory) "[DIR] " else ""
+                            "- $marker${f.path}"
+                        }
+                        ok(call, "Found ${matches.size} match(es) for '$query':\n$lines")
+                    }
+                }
+
+                else -> fail(call, "Unsupported file tool '${call.toolName}'.")
+            }
+        }
+    }
+
     companion object {
         private fun schema(
             propertiesJson: String = "",
@@ -872,11 +1027,11 @@ class ToolRegistry(
         val OVERLAY_DEFINITIONS: List<ToolDefinition> = listOf(
             ToolDefinition(
                 name = "annotate_screen",
-                description = "Draw a visual highlight (circle, rect, arrow, label, ripple) on the floating overlay.",
+                description = "Draw a visual highlight (circle, rect, arrow, label, ripple, cursor) on the floating overlay.",
                 agentRole = AgentRole.ORCHESTRATOR,
                 riskLevel = RiskLevel.LOW,
                 parametersJsonSchema = schema(
-                    """"kind":{"type":"string","enum":["CIRCLE","RECT","ARROW","LABEL","RIPPLE"],"description":"Annotation shape."},"target_text":{"type":"string","description":"Optional on-screen text to automatically locate."},"label":{"type":"string","description":"Caption to display."},"x":{"type":"number","description":"X position."},"y":{"type":"number","description":"Y position."},"width":{"type":"number","description":"Width."},"height":{"type":"number","description":"Height."},"x2":{"type":"number","description":"Arrow end X."},"y2":{"type":"number","description":"Arrow end Y."},"color_hex":{"type":"string","description":"Hex color like #22D3EE."},"duration_ms":{"type":"integer","description":"Duration in milliseconds."}"""
+                    """"kind":{"type":"string","enum":["CIRCLE","RECT","ARROW","LABEL","RIPPLE","CURSOR"],"description":"Annotation shape."},"target_text":{"type":"string","description":"Optional on-screen text to automatically locate."},"label":{"type":"string","description":"Caption to display."},"x":{"type":"number","description":"X position."},"y":{"type":"number","description":"Y position."},"width":{"type":"number","description":"Width."},"height":{"type":"number","description":"Height."},"x2":{"type":"number","description":"Arrow end X."},"y2":{"type":"number","description":"Arrow end Y."},"color_hex":{"type":"string","description":"Hex color like #22D3EE."},"duration_ms":{"type":"integer","description":"Duration in milliseconds."}"""
                 )
             ),
             ToolDefinition(
@@ -893,6 +1048,25 @@ class ToolRegistry(
                 riskLevel = RiskLevel.LOW,
                 parametersJsonSchema = schema(
                     """"enabled":{"type":"boolean","description":"True to show the floating orb, false to hide it."}"""
+                )
+            ),
+            ToolDefinition(
+                name = "configure_annotations",
+                description = "Customize the floating annotation pill text color, background color, or accent color.",
+                agentRole = AgentRole.ORCHESTRATOR,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"text_color":{"type":"string","description":"Hex color for annotation text, e.g. #E6FBFF."},"bg_color":{"type":"string","description":"Hex color for annotation pill background, e.g. #E60F1420."},"accent_color":{"type":"string","description":"Hex color for outlines, arrows, and cursor, e.g. #00E5FF."}"""
+                )
+            ),
+            ToolDefinition(
+                name = "set_action_speed",
+                description = "Adjust how quickly Ansu performs taps, swipes, and pauses between screen steps (0.5x to 2.0x).",
+                agentRole = AgentRole.ORCHESTRATOR,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"speed":{"type":"number","description":"Speed multiplier between 0.5 (slow/watchable) and 2.0 (fast)."}""",
+                    required = listOf("speed")
                 )
             )
         )
@@ -1241,6 +1415,68 @@ class ToolRegistry(
                 agentRole = AgentRole.MEMORY,
                 riskLevel = RiskLevel.LOW,
                 parametersJsonSchema = schema()
+            )
+        )
+
+        val FILE_DEFINITIONS: List<ToolDefinition> = listOf(
+            ToolDefinition(
+                name = "file_list",
+                description = "List files and folders inside Ansu's sandboxed workspace directory.",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"path":{"type":"string","description":"Optional relative subdirectory path."}"""
+                )
+            ),
+            ToolDefinition(
+                name = "file_read",
+                description = "Read UTF-8 contents of a file inside Ansu's workspace.",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"path":{"type":"string","description":"Relative file path inside workspace."}""",
+                    required = listOf("path")
+                )
+            ),
+            ToolDefinition(
+                name = "file_write",
+                description = "Create or overwrite a text file inside Ansu's workspace.",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.MEDIUM,
+                parametersJsonSchema = schema(
+                    """"path":{"type":"string","description":"Relative file path inside workspace."},"content":{"type":"string","description":"UTF-8 file content."}""",
+                    required = listOf("path", "content")
+                )
+            ),
+            ToolDefinition(
+                name = "file_delete",
+                description = "Permanently delete a file or folder inside Ansu's workspace (always requires confirmation).",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.HIGH,
+                parametersJsonSchema = schema(
+                    """"path":{"type":"string","description":"Relative file or folder path inside workspace."}""",
+                    required = listOf("path")
+                )
+            ),
+            ToolDefinition(
+                name = "file_mkdir",
+                description = "Create a new folder inside Ansu's workspace.",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.MEDIUM,
+                parametersJsonSchema = schema(
+                    """"path":{"type":"string","description":"Relative folder path to create."}""",
+                    required = listOf("path")
+                )
+            ),
+            ToolDefinition(
+                name = "file_search",
+                description = "Search workspace filenames and small text files for a query string.",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"query":{"type":"string","description":"Search query."}""",
+                    required = listOf("query")
+                )
             )
         )
     }

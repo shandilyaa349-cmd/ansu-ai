@@ -1,7 +1,10 @@
 package com.ansu.ai
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.graphics.Color
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -46,6 +49,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -110,6 +114,7 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 private fun AnsuRootApp(container: AppContainer) {
+    val context = LocalContext.current
     val selectedTab by container.selectedTab.collectAsState()
     val snackbarHostState = remember { SnackbarHostState() }
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -119,7 +124,7 @@ private fun AnsuRootApp(container: AppContainer) {
     ) { granted ->
         container.refreshPermissions()
         container.notifyUser(
-            if (granted) "Microphone enabled — tap the orb to talk!"
+            if (granted) "Microphone enabled — tap the character to talk!"
             else "Microphone permission denied."
         )
     }
@@ -132,6 +137,22 @@ private fun AnsuRootApp(container: AppContainer) {
             if (granted) "Notifications enabled."
             else "Notifications denied."
         )
+    }
+
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            val started = container.startScreenCapture(result.resultCode, data)
+            container.notifyUser(
+                if (started) "Live Screen Watch enabled (in-memory only)."
+                else "Could not start live screen capture."
+            )
+        } else {
+            container.notifyUser("Screen capture permission cancelled.")
+        }
+        container.refreshPermissions()
     }
 
     DisposableEffect(lifecycleOwner, container) {
@@ -158,6 +179,18 @@ private fun AnsuRootApp(container: AppContainer) {
     val requestNotifications: () -> Unit = {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+    val requestScreenCapture: () -> Unit = {
+        val mgr = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+        if (mgr != null) {
+            runCatching {
+                screenCaptureLauncher.launch(mgr.createScreenCaptureIntent())
+            }.onFailure {
+                container.notifyUser("Screen capture prompt unavailable on this device.")
+            }
+        } else {
+            container.notifyUser("MediaProjection service not available.")
         }
     }
 
@@ -227,7 +260,8 @@ private fun AnsuRootApp(container: AppContainer) {
                 when (tab) {
                     MainTab.ASSISTANT -> AssistantScreen(
                         container = container,
-                        onRequestMicPermission = requestMic
+                        onRequestMicPermission = requestMic,
+                        onRequestScreenCapture = requestScreenCapture
                     )
                     MainTab.BROWSER -> BrowserScreen(container = container)
                     MainTab.STUDIO -> StudioScreen(container = container)
@@ -235,7 +269,8 @@ private fun AnsuRootApp(container: AppContainer) {
                     MainTab.SETUP -> SetupScreen(
                         container = container,
                         onRequestMicPermission = requestMic,
-                        onRequestNotificationPermission = requestNotifications
+                        onRequestNotificationPermission = requestNotifications,
+                        onRequestScreenCapture = requestScreenCapture
                     )
                     MainTab.SETTINGS -> SettingsScreen(container = container)
                 }

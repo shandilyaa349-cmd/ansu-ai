@@ -233,4 +233,31 @@ class SafetyGuardianTest {
         assertEquals(0, guardian.pendingCount())
         assertNull(guardian.pendingApproval.value)
     }
+
+    @Test
+    fun fileDeleteRequiresApprovalAcrossAllModesAndBlocksTraversal() {
+        val deleteCall = call("file_delete", """{"path":"notes/old.txt"}""")
+        val deleteDef = def("file_delete", RiskLevel.HIGH, AgentRole.FILES)
+        for (mode in AutonomyMode.entries) {
+            val decision = guardian.evaluate(deleteCall, deleteDef, mode)
+            assertTrue("Expected RequireApproval for file_delete in $mode, got $decision", decision is SafetyDecision.RequireApproval)
+            assertEquals(RiskLevel.HIGH, (decision as SafetyDecision.RequireApproval).request.riskLevel)
+        }
+
+        val blockedCases = listOf(
+            call("file_read", """{"path":"../secret.txt"}""") to def("file_read", RiskLevel.LOW, AgentRole.FILES),
+            call("file_write", """{"path":"/system/build.prop","content":"x"}""") to def("file_write", RiskLevel.MEDIUM, AgentRole.FILES),
+            call("file_delete", """{"path":"/data/data/com.ansu.ai/db"}""") to def("file_delete", RiskLevel.HIGH, AgentRole.FILES),
+            call("file_list", """{"path":"..\\windows"}""") to def("file_list", RiskLevel.LOW, AgentRole.FILES)
+        )
+        for (mode in AutonomyMode.entries) {
+            for ((toolCall, toolDef) in blockedCases) {
+                val decision = guardian.evaluate(toolCall, toolDef, mode)
+                assertTrue(
+                    "Expected Block for ${toolCall.toolName} (${toolCall.argsJson}) in $mode, got $decision",
+                    decision is SafetyDecision.Block
+                )
+            }
+        }
+    }
 }

@@ -40,7 +40,12 @@ class SettingsStore(
         val sanitized = settings.copy(
             speechRate = settings.speechRate.coerceIn(0.5f, 2.0f),
             maxSteps = settings.maxSteps.coerceIn(1, 30),
-            systemPersona = settings.systemPersona.ifBlank { AiSettings.DEFAULT_SYSTEM_PERSONA }
+            systemPersona = settings.systemPersona.ifBlank { AiSettings.DEFAULT_SYSTEM_PERSONA },
+            actionSpeed = settings.actionSpeed.coerceIn(0.5f, 2.0f),
+            screenWatchIntervalMs = settings.screenWatchIntervalMs.coerceIn(500L, 5000L),
+            annotationTextColor = settings.annotationTextColor.trim().ifBlank { DEFAULT_ANNOTATION_TEXT_COLOR },
+            annotationBgColor = settings.annotationBgColor.trim().ifBlank { DEFAULT_ANNOTATION_BG_COLOR },
+            annotationAccentColor = settings.annotationAccentColor.trim().ifBlank { DEFAULT_ANNOTATION_ACCENT_COLOR }
         )
         prefs.edit()
             .putString(KEY_PROVIDER, sanitized.provider.name)
@@ -54,6 +59,12 @@ class SettingsStore(
             .putBoolean(KEY_AUTO_MEMORY, sanitized.autoMemory)
             .putInt(KEY_MAX_STEPS, sanitized.maxSteps)
             .putString(KEY_SYSTEM_PERSONA, sanitized.systemPersona)
+            .putFloat(KEY_ACTION_SPEED, sanitized.actionSpeed)
+            .putBoolean(KEY_CONTINUOUS_SCREEN_WATCH, sanitized.continuousScreenWatch)
+            .putLong(KEY_SCREEN_WATCH_INTERVAL_MS, sanitized.screenWatchIntervalMs)
+            .putString(KEY_ANNOTATION_TEXT_COLOR, sanitized.annotationTextColor)
+            .putString(KEY_ANNOTATION_BG_COLOR, sanitized.annotationBgColor)
+            .putString(KEY_ANNOTATION_ACCENT_COLOR, sanitized.annotationAccentColor)
             .apply()
         _settings.value = sanitized
     }
@@ -96,7 +107,22 @@ class SettingsStore(
             maxSteps = prefs.getInt(KEY_MAX_STEPS, 12).coerceIn(1, 30),
             systemPersona = prefs.getString(KEY_SYSTEM_PERSONA, null)
                 ?.takeIf { it.isNotBlank() }
-                ?: AiSettings.DEFAULT_SYSTEM_PERSONA
+                ?: AiSettings.DEFAULT_SYSTEM_PERSONA,
+            actionSpeed = prefs.getFloat(KEY_ACTION_SPEED, 1.0f).coerceIn(0.5f, 2.0f),
+            continuousScreenWatch = prefs.getBoolean(KEY_CONTINUOUS_SCREEN_WATCH, true),
+            screenWatchIntervalMs = prefs.getLong(KEY_SCREEN_WATCH_INTERVAL_MS, 1200L).coerceIn(500L, 5000L),
+            annotationTextColor = prefs.getString(KEY_ANNOTATION_TEXT_COLOR, null)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_ANNOTATION_TEXT_COLOR,
+            annotationBgColor = prefs.getString(KEY_ANNOTATION_BG_COLOR, null)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_ANNOTATION_BG_COLOR,
+            annotationAccentColor = prefs.getString(KEY_ANNOTATION_ACCENT_COLOR, null)
+                ?.trim()
+                ?.takeIf { it.isNotBlank() }
+                ?: DEFAULT_ANNOTATION_ACCENT_COLOR
         )
     }
 
@@ -114,6 +140,16 @@ class SettingsStore(
         private const val KEY_AUTO_MEMORY = "auto_memory"
         private const val KEY_MAX_STEPS = "max_steps"
         private const val KEY_SYSTEM_PERSONA = "system_persona"
+        private const val KEY_ACTION_SPEED = "action_speed"
+        private const val KEY_CONTINUOUS_SCREEN_WATCH = "continuous_screen_watch"
+        private const val KEY_SCREEN_WATCH_INTERVAL_MS = "screen_watch_interval_ms"
+        private const val KEY_ANNOTATION_TEXT_COLOR = "annotation_text_color"
+        private const val KEY_ANNOTATION_BG_COLOR = "annotation_bg_color"
+        private const val KEY_ANNOTATION_ACCENT_COLOR = "annotation_accent_color"
+
+        private const val DEFAULT_ANNOTATION_TEXT_COLOR = "#E6FBFF"
+        private const val DEFAULT_ANNOTATION_BG_COLOR = "#E60F1420"
+        private const val DEFAULT_ANNOTATION_ACCENT_COLOR = "#00E5FF"
 
         fun defaultProviderForKey(apiKey: String): ProviderType =
             if (apiKey.isNotBlank()) ProviderType.GEMINI else ProviderType.LOCAL_OFFLINE

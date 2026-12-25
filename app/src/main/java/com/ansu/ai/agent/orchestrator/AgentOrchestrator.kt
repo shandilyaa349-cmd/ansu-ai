@@ -22,6 +22,7 @@ import com.ansu.ai.core.model.MessageRole
 import com.ansu.ai.core.model.OverlayController
 import com.ansu.ai.core.model.ProviderType
 import com.ansu.ai.core.model.RiskLevel
+import com.ansu.ai.core.model.ScreenCaptureProvider
 import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.model.ScreenSnapshot
 import com.ansu.ai.core.model.SettingsRepository
@@ -44,11 +45,13 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.util.UUID
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Multi-agent orchestrator coordinating Ansu AI's perception, memory recall, safety gating,
- * offline command routing, LLM tool-calling loop, audit logging, overlay feedback, and speech.
+ * Multi-agent orchestrator coordinating Ansu AI's perception, live screen watch, memory recall,
+ * safety gating, offline command routing, pause/resume/mid-task correction, LLM tool-calling loop,
+ * stuck-loop recovery, audit logging, overlay feedback, and speech.
  */
 class AgentOrchestrator(
     private val settingsRepository: SettingsRepository,
@@ -61,7 +64,8 @@ class AgentOrchestrator(
     private val screenController: ScreenController? = null,
     private val localRouter: LocalCommandRouter = LocalCommandRouter(),
     private val autoMemoryExtractor: (suspend (String) -> List<MemoryItem>)? = null,
-    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO),
+    private val screenCaptureProvider: ScreenCaptureProvider? = null
 ) : AgentOrchestratorApi {
 
     private val _state = MutableStateFlow(AssistantState.IDLE)
@@ -78,6 +82,10 @@ class AgentOrchestrator(
     private val _isRunning = MutableStateFlow(false)
     override val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
 
+    private val _isPaused = MutableStateFlow(false)
+    override val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
+
+    private val correctionQueue = ConcurrentLinkedQueue<String>()
     private val activeRequestId = AtomicReference<String?>(null)
     @Volatile
     private var activeJob: Job? = null
@@ -106,11 +114,13 @@ class AgentOrchestrator(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
-        // Barge-in: halt speech, cancel prior run, and clear any waiting approvals.
+        // Barge-in: halt speech, reset pause/corrections, cancel prior run, clear waiting approvals.
         voiceController?.stopSpeaking()
         val previousJob = activeJob
         val requestId = "req_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         activeRequestId.set(requestId)
+        _isPaused.value = false
+        correctionQueue.clear()
         safetyGuardian.cancelAllPending()
         overlayController?.hideApprovalCard()
         previousJob?.cancel()
@@ -127,12 +137,49 @@ class AgentOrchestrator(
         safetyGuardian.resolveApproval(callId, approved)
     }
 
+    override fun pauseTask() {
+        if (!_isRunning.value && activeRequestId.get() == null) return
+        _isPaused.value = true
+        voiceController?.stopSpeaking()
+        voiceController?.stopListening()
+        setState(AssistantState.PAUSED, "Paused — tap Resume to continue")
+        activeRequestId.get()?.let { reqId ->
+            emitStep(reqId, AgentRole.ORCHESTRATOR, "Paused", "Waiting for resume or live correction.", StepStatus.PENDING)
+        }
+    }
+
+    override fun resumeTask() {
+        if (!_isPaused.value) return
+        _isPaused.value = false
+        if (activeRequestId.get() != null) {
+            setState(AssistantState.THINKING, "Resuming...")
+            activeRequestId.get()?.let { reqId ->
+                emitStep(reqId, AgentRole.ORCHESTRATOR, "Resumed", "Continuing task.", StepStatus.RUNNING)
+            }
+        }
+    }
+
+    override fun injectCorrection(feedback: String) {
+        val trimmed = feedback.trim()
+        if (trimmed.isEmpty()) return
+        correctionQueue.add(trimmed)
+        voiceController?.stopSpeaking()
+        activeRequestId.get()?.let { reqId ->
+            emitStep(reqId, AgentRole.ORCHESTRATOR, "Live correction", trimmed.take(120), StepStatus.RUNNING)
+        }
+        if (_isPaused.value) {
+            resumeTask()
+        }
+    }
+
     override fun cancelCurrentTask() {
         cancel()
     }
 
     fun cancel() {
         activeRequestId.set(null)
+        _isPaused.value = false
+        correctionQueue.clear()
         voiceController?.stopSpeaking()
         safetyGuardian.cancelAllPending()
         overlayController?.hideApprovalCard()
@@ -144,6 +191,12 @@ class AgentOrchestrator(
 
     override fun clearSteps() {
         _steps.value = emptyList()
+    }
+
+    private suspend fun awaitIfPaused(requestId: String) {
+        while (_isPaused.value && isActive(requestId)) {
+            delay(150L)
+        }
     }
 
     private suspend fun runOrchestration(
@@ -169,13 +222,11 @@ class AgentOrchestrator(
             )
 
             // 2. Optional zero-API-key auto-memory extraction.
+            // Note: autoMemoryExtractor (e.g. MemoryRepositoryImpl.extractAndSaveMemories) handles persistence directly.
             val extractor = autoMemoryExtractor
             if (settings.autoMemory && extractor != null) {
                 runCatching {
-                    val extracted = extractor.invoke(userText)
-                    for (item in extracted) {
-                        memoryRepository.saveMemory(item)
-                    }
+                    extractor.invoke(userText)
                 }
             }
 
@@ -275,6 +326,7 @@ class AgentOrchestrator(
         var anyFailedOrBlocked = false
 
         for (call in route.toolCalls) {
+            awaitIfPaused(requestId)
             if (!isActive(requestId)) return ""
             val result = executeWithSafety(call, settings, activePackage, requestId)
             if (result.success) {
@@ -282,6 +334,9 @@ class AgentOrchestrator(
             } else {
                 anyFailedOrBlocked = true
                 outcomes.add(result.error ?: "Action '${call.toolName}' did not run.")
+            }
+            if (call.toolName in SCREEN_MUTATING_TOOLS && route.toolCalls.size > 1) {
+                delay((650L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong())
             }
         }
 
@@ -334,11 +389,21 @@ class AgentOrchestrator(
 
         val definitions = toolRegistry.allDefinitions()
         val maxSteps = settings.maxSteps.coerceIn(1, 25)
+        val useVision = settings.provider != ProviderType.LOCAL_OFFLINE &&
+            (attachScreen || settings.continuousScreenWatch)
         var lastText = ""
         var activePackage = snapshot?.packageName.orEmpty()
+        var lastScreenHash = computeScreenHash(snapshot)
+        var lastStuckSignature: String? = null
+        var consecutiveStuckCount = 0
 
         for (stepIndex in 1..maxSteps) {
+            awaitIfPaused(requestId)
             if (!isActive(requestId)) return ""
+
+            // Drain any live mid-task user corrections before calling the model.
+            drainCorrectionsInto(conversation)
+
             setState(AssistantState.THINKING, if (stepIndex == 1) "Thinking..." else "Step $stepIndex/$maxSteps...")
 
             var emittedViaCallback = false
@@ -355,6 +420,11 @@ class AgentOrchestrator(
             }
 
             if (response.toolCalls.isEmpty()) {
+                // If a correction arrived while the model was replying, continue loop to honor it!
+                if (correctionQueue.isNotEmpty() && stepIndex < maxSteps) {
+                    drainCorrectionsInto(conversation)
+                    continue
+                }
                 return response.text.ifBlank { lastText }
             }
 
@@ -370,7 +440,10 @@ class AgentOrchestrator(
 
             // Execute each requested tool through SafetyGuardian → ToolRegistry → AuditLog.
             for (call in normalizedCalls) {
+                awaitIfPaused(requestId)
                 if (!isActive(requestId)) return ""
+
+                val previousScreenHash = lastScreenHash
                 val result = executeWithSafety(call, settings, activePackage, requestId)
                 if (call.toolName == "read_screen" && result.success) {
                     activePackage = result.artifacts["package"] ?: activePackage
@@ -388,11 +461,87 @@ class AgentOrchestrator(
                         toolName = call.toolName
                     )
                 )
+
+                val isMutatingScreen = call.toolName in SCREEN_MUTATING_TOOLS
+                var newScreenHash = previousScreenHash
+                if (isMutatingScreen) {
+                    val settleMs = (650L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong()
+                    delay(settleMs)
+                    awaitIfPaused(requestId)
+                    if (!isActive(requestId)) return ""
+
+                    if (settings.continuousScreenWatch) {
+                        val updatedSnap = captureContextSnapshot(useVision, settings)
+                        if (updatedSnap != null) {
+                            activePackage = updatedSnap.packageName.ifBlank { activePackage }
+                            newScreenHash = computeScreenHash(updatedSnap)
+                            val liveNote = buildString {
+                                append("LIVE SCREEN UPDATE after '${call.toolName}':")
+                                if (updatedSnap.packageName.isNotBlank()) {
+                                    append(" app=${updatedSnap.packageName}")
+                                }
+                                if (updatedSnap.summary.isNotBlank()) {
+                                    append("\n${updatedSnap.summary.take(1200)}")
+                                }
+                            }
+                            conversation.add(
+                                LlmChatMessage(
+                                    role = "user",
+                                    content = liveNote,
+                                    imageBase64 = if (useVision) updatedSnap.screenshotBase64 else null
+                                )
+                            )
+                        }
+                    }
+                }
+                lastScreenHash = newScreenHash
+
+                // Stuck-loop detection & smart recovery guidance.
+                val signature = "${call.toolName}|${call.argsJson.trim()}"
+                val screenUnchanged = isMutatingScreen &&
+                    settings.continuousScreenWatch &&
+                    previousScreenHash.isNotEmpty() &&
+                    newScreenHash == previousScreenHash
+                val isStuckAttempt = !result.success || screenUnchanged
+
+                if (isStuckAttempt) {
+                    if (signature == lastStuckSignature) {
+                        consecutiveStuckCount++
+                    } else {
+                        lastStuckSignature = signature
+                        consecutiveStuckCount = 1
+                    }
+
+                    if (consecutiveStuckCount == 2) {
+                        val hint = "RECOVERY HINT: Previous action '${call.toolName}' did not change the screen or failed twice — try reading updated nodes, scrolling, or using a different control."
+                        conversation.add(LlmChatMessage(role = "user", content = hint))
+                        emitStep(requestId, AgentRole.ORCHESTRATOR, "Recovery hint", "Trying alternate strategy after 2 stuck attempts.", StepStatus.RUNNING)
+                    } else if (consecutiveStuckCount >= 3) {
+                        val msg = "I stopped because '${call.toolName}' got stuck (failed or did not change the screen 3 times in a row). Tell me how you'd like to proceed."
+                        emitStep(requestId, AgentRole.ORCHESTRATOR, "Stuck-loop stop", msg, StepStatus.FAILED)
+                        return msg
+                    }
+                } else {
+                    lastStuckSignature = null
+                    consecutiveStuckCount = 0
+                }
             }
         }
 
         return lastText.ifBlank {
             "I reached the maximum number of steps ($maxSteps) for this task. Here's where I stopped — ask me to continue if needed."
+        }
+    }
+
+    private fun drainCorrectionsInto(conversation: MutableList<LlmChatMessage>) {
+        while (true) {
+            val feedback = correctionQueue.poll() ?: break
+            conversation.add(
+                LlmChatMessage(
+                    role = "user",
+                    content = "USER LIVE CORRECTION: $feedback"
+                )
+            )
         }
     }
 
@@ -550,14 +699,49 @@ class AgentOrchestrator(
         attachScreen: Boolean,
         settings: AiSettings
     ): ScreenSnapshot? {
-        val sc = screenController ?: return null
-        if (!sc.isConnected.value) return sc.currentSnapshot.value
+        val sc = screenController
         val canUseVision = attachScreen && settings.provider != ProviderType.LOCAL_OFFLINE
-        return if (canUseVision) {
-            runCatching { sc.captureSnapshot(includeScreenshot = true) }.getOrNull() ?: sc.currentSnapshot.value
+
+        val liveFrame = if (canUseVision) {
+            val provider = screenCaptureProvider
+            if (provider != null && provider.isCapturing.value) {
+                val age = System.currentTimeMillis() - provider.lastFrameTimestampMs.value
+                if (age in 0..5000L) provider.latestFrameBase64.value else null
+            } else null
+        } else null
+
+        if (sc == null) {
+            return if (!liveFrame.isNullOrBlank()) {
+                ScreenSnapshot(screenshotBase64 = liveFrame, summary = "Live MediaProjection frame captured.")
+            } else null
+        }
+
+        if (!sc.isConnected.value) {
+            val existing = sc.currentSnapshot.value
+            return if (!liveFrame.isNullOrBlank()) {
+                (existing ?: ScreenSnapshot()).copy(screenshotBase64 = liveFrame)
+            } else existing
+        }
+
+        val captured = if (canUseVision) {
+            runCatching { sc.captureSnapshot(includeScreenshot = liveFrame == null) }.getOrNull() ?: sc.currentSnapshot.value
+        } else if (settings.continuousScreenWatch) {
+            runCatching { sc.captureSnapshot(includeScreenshot = false) }.getOrNull() ?: sc.currentSnapshot.value
         } else {
             sc.currentSnapshot.value
         }
+
+        return if (!liveFrame.isNullOrBlank()) {
+            (captured ?: ScreenSnapshot()).copy(screenshotBase64 = liveFrame)
+        } else {
+            captured
+        }
+    }
+
+    private fun computeScreenHash(snapshot: ScreenSnapshot?): String {
+        if (snapshot == null) return ""
+        val key = "${snapshot.packageName}|${snapshot.summary.take(500)}|${snapshot.nodes.size}|${snapshot.screenshotBase64?.length ?: 0}"
+        return if (key == "||0|0") "" else key
     }
 
     private fun buildSystemPrompt(
@@ -567,8 +751,8 @@ class AgentOrchestrator(
     ): String = buildString {
         appendLine(settings.systemPersona.ifBlank { AiSettings.DEFAULT_SYSTEM_PERSONA })
         appendLine()
-        appendLine("You coordinate specialist roles: SCREEN (read/tap/scroll/type), PHONE (apps/alarms/flashlight/battery/comms), BROWSER (navigate/search/extract), CODER (build live web apps in Code Studio), MEMORY (remember/recall facts), and ORCHESTRATOR (floating annotations & multi-step planning).")
-        appendLine("Safety mode: ${settings.autonomyMode.name}. Never ask for or enter passwords, OTPs, CVVs, or payment card numbers. Keep final answers concise and friendly for mobile voice playback.")
+        appendLine("You coordinate specialist roles: SCREEN (read/tap/scroll/type), PHONE (apps/alarms/flashlight/battery/comms), BROWSER (navigate/search/extract), CODER (build live web apps in Code Studio), FILES (sandboxed workspace files), MEMORY (remember/recall facts), and ORCHESTRATOR (floating annotations, cursor, speed, style & multi-step planning).")
+        appendLine("Safety mode: ${settings.autonomyMode.name}. Action speed: ${"%.1f".format(settings.actionSpeed)}x. Continuous screen watch: ${settings.continuousScreenWatch}. Never ask for or enter passwords, OTPs, CVVs, or payment card numbers. If you receive a USER LIVE CORRECTION message, adapt immediately. Keep final answers concise and friendly for mobile voice playback.")
 
         if (memories.isNotEmpty()) {
             appendLine()
@@ -659,6 +843,24 @@ class AgentOrchestrator(
     }
 
     companion object {
+        private val SCREEN_MUTATING_TOOLS = setOf(
+            "tap",
+            "long_press",
+            "swipe",
+            "scroll_screen",
+            "click_text",
+            "click_node",
+            "type_text",
+            "press_back",
+            "press_home",
+            "open_recents",
+            "open_app",
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+            "browser_scroll"
+        )
+
         private val SCREEN_VISION_HINTS = listOf(
             "on my screen",
             "on screen",

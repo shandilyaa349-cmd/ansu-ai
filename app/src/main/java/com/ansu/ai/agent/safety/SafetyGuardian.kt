@@ -172,6 +172,7 @@ class SafetyGuardian {
             val explanation = when (tool) {
                 "compose_sms" -> "Ansu wants to prepare an SMS message. Please review and approve."
                 "compose_email" -> "Ansu wants to prepare an email draft. Please review and approve."
+                "file_delete" -> "Ansu wants to permanently delete a workspace file. Please review and approve."
                 else -> "Action '${call.toolName}' can affect external systems or send data and requires your approval."
             }
             return RiskLevel.HIGH to explanation
@@ -199,6 +200,8 @@ class SafetyGuardian {
             val reason = when (tool) {
                 "studio_delete_file" -> "Delete a file from your Code Studio project."
                 "memory_delete" -> "Delete a saved memory item."
+                "file_write" -> "Create or overwrite a file in your Ansu workspace."
+                "file_mkdir" -> "Create a folder in your Ansu workspace."
                 "open_url" -> "Open an external web link."
                 "share_text" -> "Share text with another app."
                 "set_clipboard" -> "Replace your device clipboard contents."
@@ -303,6 +306,10 @@ class SafetyGuardian {
         val combined = "$argsLower $textLower"
         if (DESTRUCTIVE_PATTERNS.any { it.containsMatchIn(combined) }) return true
 
+        if (tool in FILE_TOOLS && DANGEROUS_FILE_PATH_PATTERNS.any { it.containsMatchIn(textLower) || it.containsMatchIn(argsLower) }) {
+            return true
+        }
+
         if (tool in PAYMENT_SENSITIVE_TOOLS && PAYMENT_CONFIRM_PATTERNS.any { it.containsMatchIn(textLower) }) {
             return true
         }
@@ -321,6 +328,8 @@ class SafetyGuardian {
                 "Blocked: Factory reset or wiping device data is never permitted."
             combined.contains("rm -rf") || combined.contains("mkfs") || combined.contains("dd if=") ->
                 "Blocked: Destructive system or filesystem command detected."
+            tool in FILE_TOOLS && DANGEROUS_FILE_PATH_PATTERNS.any { it.containsMatchIn(textLower) || it.containsMatchIn(argsLower) } ->
+                "Blocked: File operations outside the Ansu workspace (path traversal or system paths) are not permitted."
             PAYMENT_CONFIRM_PATTERNS.any { it.containsMatchIn(textLower) } ->
                 "Blocked: Ansu cannot confirm payments, bank transfers, or enter UPI PINs."
             SECURITY_UNINSTALL_PATTERNS.any { it.containsMatchIn(textLower) } ->
@@ -367,7 +376,12 @@ class SafetyGuardian {
 
     companion object {
         private val BLOCKED_TOOL_NAMES = setOf("factory_reset", "wipe_device", "confirm_payment")
-        private val ALWAYS_HIGH_TOOLS = setOf("compose_sms", "compose_email", "run_termux_command", "shell_exec")
+        private val ALWAYS_HIGH_TOOLS = setOf(
+            "compose_sms", "compose_email", "run_termux_command", "shell_exec", "file_delete"
+        )
+        private val FILE_TOOLS = setOf(
+            "file_list", "file_read", "file_write", "file_delete", "file_mkdir", "file_search"
+        )
         private val TEXT_INPUT_TOOLS = setOf("type_text", "browser_type")
         private val UI_COMMIT_TOOLS = setOf(
             "tap", "long_press", "click_text", "click_node", "type_text",
@@ -397,7 +411,10 @@ class SafetyGuardian {
             "macro_list",
             "browser_read_page",
             "studio_list_projects",
-            "studio_read_file"
+            "studio_read_file",
+            "file_list",
+            "file_read",
+            "file_search"
         )
 
         private val HIGH_STAKES_VERBS = listOf(
@@ -443,6 +460,14 @@ class SafetyGuardian {
             Regex("\\breboot\\s+bootloader\\b"),
             Regex(":\\(\\)\\s*\\{"),
             Regex("chmod\\s+-r\\s+777\\s+/")
+        )
+
+        private val DANGEROUS_FILE_PATH_PATTERNS = listOf(
+            Regex("\\.\\.[\\\\/]"),
+            Regex("(^|[\"'\\s])/system(/|$|[\"'\\s])"),
+            Regex("(^|[\"'\\s])/data/data(/|$|[\"'\\s])"),
+            Regex("(^|[\"'\\s])/proc(/|$|[\"'\\s])"),
+            Regex("(^|[\"'\\s])/dev(/|$|[\"'\\s])")
         )
 
         private val PAYMENT_CONFIRM_PATTERNS = listOf(

@@ -56,7 +56,16 @@ class ToolRegistryTest {
         assertTrue(AgentRole.BROWSER in rolesPresent)
         assertTrue(AgentRole.CODER in rolesPresent)
         assertTrue(AgentRole.MEMORY in rolesPresent)
+        assertTrue(AgentRole.FILES in rolesPresent)
         assertTrue(AgentRole.ORCHESTRATOR in rolesPresent)
+
+        val expectedNewTools = listOf(
+            "file_list", "file_read", "file_write", "file_delete", "file_mkdir", "file_search",
+            "configure_annotations", "set_action_speed"
+        )
+        for (toolName in expectedNewTools) {
+            assertTrue("Expected tool '$toolName' to be registered", toolName in names)
+        }
 
         for (def in defs) {
             assertTrue("Blank description for ${def.name}", def.description.isNotBlank())
@@ -72,6 +81,59 @@ class ToolRegistryTest {
                 )
             }
         }
+    }
+
+    @Test
+    fun dispatchesFileToolsStyleConfigActionSpeedAndVirtualCursor() = runTest {
+        val screen = mockk<ScreenController>(relaxed = true)
+        every { screen.isConnected } returns MutableStateFlow(true)
+        coEvery { screen.tapAt(any(), any()) } returns true
+
+        val files = mockk<com.ansu.ai.core.model.FileManagerController>(relaxed = true)
+        coEvery { files.listFiles(any()) } returns listOf(
+            com.ansu.ai.core.model.WorkspaceFileInfo("welcome.txt", "welcome.txt", false, 42L, 0L)
+        )
+        coEvery { files.readFile("welcome.txt") } returns ToolExecutionResult("r", "file_read", true, "Hello!")
+        coEvery { files.createDirectory("docs") } returns ToolExecutionResult("m", "file_mkdir", true, "Created docs")
+        coEvery { files.deleteFile("old.txt") } returns ToolExecutionResult("d", "file_delete", true, "Deleted old.txt")
+
+        val emittedEvents = mutableListOf<AgentEvent>()
+        var updatedSpeed: Float? = null
+        val registry = ToolRegistry(
+            screenController = screen,
+            onEvent = { emittedEvents.add(it) },
+            fileManagerController = files,
+            onActionSpeedChanged = { updatedSpeed = it }
+        )
+
+        val listRes = registry.execute(ToolCallRequest("f1", "r1", "file_list", "{}"))
+        assertTrue(listRes.success)
+        assertTrue(listRes.output.contains("welcome.txt"))
+
+        val readRes = registry.execute(ToolCallRequest("f2", "r1", "file_read", """{"path":"welcome.txt"}"""))
+        assertTrue(readRes.success)
+
+        val mkdirRes = registry.execute(ToolCallRequest("f3", "r1", "file_mkdir", """{"path":"docs"}"""))
+        assertTrue(mkdirRes.success)
+
+        val delRes = registry.execute(ToolCallRequest("f4", "r1", "file_delete", """{"path":"old.txt"}"""))
+        assertTrue(delRes.success)
+
+        val styleRes = registry.execute(
+            ToolCallRequest("s1", "r1", "configure_annotations", """{"accent_color":"#10B981","text_color":"#FFFFFF"}""")
+        )
+        assertTrue(styleRes.success)
+        assertTrue(emittedEvents.any { it is AgentEvent.AnnotationStyleChanged && it.accentColor == "#10B981" })
+
+        val speedRes = registry.execute(ToolCallRequest("sp1", "r1", "set_action_speed", """{"speed":3.0}"""))
+        assertTrue(speedRes.success)
+        assertEquals(2.0f, updatedSpeed)
+        assertEquals("2.0", speedRes.artifacts["action_speed"])
+
+        val tapRes = registry.execute(ToolCallRequest("t1", "r1", "tap", """{"x":120,"y":340}"""))
+        assertTrue(tapRes.success)
+        val annotationEvents = emittedEvents.filterIsInstance<AgentEvent.AnnotationRequested>()
+        assertTrue(annotationEvents.any { evt -> evt.annotations.any { it.kind == com.ansu.ai.core.model.AnnotationKind.CURSOR } })
     }
 
     @Test

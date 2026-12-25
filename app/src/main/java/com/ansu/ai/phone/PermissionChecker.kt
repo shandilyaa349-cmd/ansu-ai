@@ -10,6 +10,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.ansu.ai.accessibility.AnsuAccessibilityService
 import com.ansu.ai.accessibility.ScreenControllerHolder
+import com.ansu.ai.capture.ScreenCaptureService
 import com.ansu.ai.core.model.PermissionStatus
 
 /**
@@ -19,13 +20,16 @@ class PermissionChecker(private val context: Context) {
 
     fun checkStatus(): PermissionStatus {
         val accessibilityEnabled = isAccessibilityEnabled()
+        val mediaProjectionActive = ScreenCaptureService.holder.isCapturing.value
         return PermissionStatus(
             accessibilityEnabled = accessibilityEnabled,
             overlayGranted = isOverlayGranted(),
             microphoneGranted = isMicrophoneGranted(),
             notificationsGranted = areNotificationsGranted(),
             batteryOptimizationIgnored = isBatteryOptimizationIgnored(),
-            screenCaptureReady = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && accessibilityEnabled
+            screenCaptureReady = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && accessibilityEnabled) ||
+                mediaProjectionActive,
+            mediaProjectionActive = mediaProjectionActive
         )
     }
 

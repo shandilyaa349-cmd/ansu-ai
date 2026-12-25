@@ -190,4 +190,82 @@ class LocalCommandRouterTest {
         assertFalse(unknown.matched)
         assertTrue(unknown.toolCalls.isEmpty())
     }
+
+    @Test
+    fun routesFilesAnnotationStyleSpeedAndMultiAppChains() {
+        // File manager
+        assertEquals("file_list", router.route("list files").toolCalls.single().toolName)
+        val listDocs = router.route("list files in docs")
+        assertEquals("file_list", listDocs.toolCalls.single().toolName)
+        assertEquals("docs", argsOf(listDocs)["path"]?.jsonPrimitive?.content)
+
+        val mkdir = router.route("create folder notes")
+        assertEquals("file_mkdir", mkdir.toolCalls.single().toolName)
+        assertEquals("notes", argsOf(mkdir)["path"]?.jsonPrimitive?.content)
+
+        val fSearch = router.route("search files for report")
+        assertEquals("file_search", fSearch.toolCalls.single().toolName)
+        assertEquals("report", argsOf(fSearch)["query"]?.jsonPrimitive?.content)
+
+        val fRead = router.route("read file welcome.txt")
+        assertEquals("file_read", fRead.toolCalls.single().toolName)
+        assertEquals("welcome.txt", argsOf(fRead)["path"]?.jsonPrimitive?.content)
+
+        val fDelete = router.route("delete file old.txt")
+        assertEquals("file_delete", fDelete.toolCalls.single().toolName)
+        assertEquals("old.txt", argsOf(fDelete)["path"]?.jsonPrimitive?.content)
+
+        // Annotation styles
+        val accent = router.route("change annotation color to green")
+        assertEquals("configure_annotations", accent.toolCalls.single().toolName)
+        assertEquals("#10B981", argsOf(accent)["accent_color"]?.jsonPrimitive?.content)
+
+        val bg = router.route("annotation background light")
+        assertEquals("configure_annotations", bg.toolCalls.single().toolName)
+        assertEquals("#F0F8FAFF", argsOf(bg)["bg_color"]?.jsonPrimitive?.content)
+
+        val txt = router.route("annotation text color white")
+        assertEquals("configure_annotations", txt.toolCalls.single().toolName)
+        assertEquals("#F8FAFC", argsOf(txt)["text_color"]?.jsonPrimitive?.content)
+
+        // Action speed
+        val slow = router.route("slow down")
+        assertEquals("set_action_speed", slow.toolCalls.single().toolName)
+        assertEquals(0.7f, argsOf(slow)["speed"]?.jsonPrimitive?.content?.toFloat())
+
+        val fast = router.route("speed up")
+        assertEquals("set_action_speed", fast.toolCalls.single().toolName)
+        assertEquals(1.5f, argsOf(fast)["speed"]?.jsonPrimitive?.content?.toFloat())
+
+        val explicit = router.route("set speed to 1.8")
+        assertEquals("set_action_speed", explicit.toolCalls.single().toolName)
+        assertEquals(1.8f, argsOf(explicit)["speed"]?.jsonPrimitive?.content?.toFloat())
+
+        // Multi-app workflow chaining
+        val ytSearch = router.route("open youtube and search for kotlin")
+        assertEquals(listOf("open_app", "click_text", "type_text"), ytSearch.toolCalls.map { it.toolName })
+        assertEquals("youtube", argsOf(ytSearch, 0)["app"]?.jsonPrimitive?.content)
+        assertEquals("kotlin", argsOf(ytSearch, 2)["text"]?.jsonPrimitive?.content)
+
+        val chromeNav = router.route("open chrome and go to example.com")
+        assertEquals(listOf("open_app", "open_url"), chromeNav.toolCalls.map { it.toolName })
+        assertEquals("https://example.com", argsOf(chromeNav, 1)["url"]?.jsonPrimitive?.content)
+
+        val browserChain = router.route("open browser and search for compose")
+        assertEquals(listOf("browser_search"), browserChain.toolCalls.map { it.toolName })
+        assertEquals(MainTab.BROWSER, browserChain.suggestedTab)
+
+        val appScroll = router.route("open reddit and scroll down")
+        assertEquals(listOf("open_app", "scroll_screen"), appScroll.toolCalls.map { it.toolName })
+        assertEquals("down", argsOf(appScroll, 1)["direction"]?.jsonPrimitive?.content)
+
+        val buildPreview = router.route("build a calculator app and preview it")
+        assertEquals(listOf("studio_create_project", "studio_open_preview"), buildPreview.toolCalls.map { it.toolName })
+        assertEquals("calculator", argsOf(buildPreview, 0)["template_type"]?.jsonPrimitive?.content)
+
+        // Normalized template aliases
+        assertEquals("web_app", argsOf(router.route("create a pomodoro app"))["template_type"]?.jsonPrimitive?.content)
+        assertEquals("web_app", argsOf(router.route("create a notes app"))["template_type"]?.jsonPrimitive?.content)
+        assertEquals("web_app", argsOf(router.route("create a portfolio website"))["template_type"]?.jsonPrimitive?.content)
+    }
 }

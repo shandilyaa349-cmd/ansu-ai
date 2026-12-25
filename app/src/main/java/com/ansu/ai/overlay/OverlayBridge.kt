@@ -18,6 +18,10 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 object OverlayBridge {
 
+    const val DEFAULT_TEXT_COLOR = "#E6FBFF"
+    const val DEFAULT_BG_COLOR = "#E60F1420"
+    const val DEFAULT_ACCENT_COLOR = "#00E5FF"
+
     internal interface AnnotationSink {
         fun showAnnotation(annotation: OverlayAnnotation)
         fun showAnnotations(annotations: List<OverlayAnnotation>)
@@ -45,6 +49,15 @@ object OverlayBridge {
     private val _isPaused = MutableStateFlow(false)
     val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
 
+    private val _annotationTextColor = MutableStateFlow(DEFAULT_TEXT_COLOR)
+    val annotationTextColor: StateFlow<String> = _annotationTextColor.asStateFlow()
+
+    private val _annotationBgColor = MutableStateFlow(DEFAULT_BG_COLOR)
+    val annotationBgColor: StateFlow<String> = _annotationBgColor.asStateFlow()
+
+    private val _annotationAccentColor = MutableStateFlow(DEFAULT_ACCENT_COLOR)
+    val annotationAccentColor: StateFlow<String> = _annotationAccentColor.asStateFlow()
+
     private val _orbTapEvents = MutableSharedFlow<Unit>(extraBufferCapacity = 8)
     val orbTapEvents: SharedFlow<Unit> = _orbTapEvents.asSharedFlow()
 
@@ -63,6 +76,7 @@ object OverlayBridge {
     // Direct callback hooks for lightweight wiring from AppContainer / MainActivity.
     @Volatile var onOrbTap: (() -> Unit)? = null
     @Volatile var onTextSubmit: ((String) -> Unit)? = null
+    @Volatile var onCorrectSubmit: ((String) -> Unit)? = null
     @Volatile var onApprovalDecision: ((callId: String, approved: Boolean) -> Unit)? = null
     @Volatile var onStopRequested: (() -> Unit)? = null
     @Volatile var onOpenAppRequested: (() -> Unit)? = null
@@ -76,6 +90,11 @@ object OverlayBridge {
 
     fun updateState(state: AssistantState, subtitle: String? = _subtitle.value) {
         _assistantState.value = state
+        if (state == AssistantState.PAUSED) {
+            _isPaused.value = true
+        } else if (state == AssistantState.LISTENING || state == AssistantState.ACTING || state == AssistantState.THINKING) {
+            _isPaused.value = false
+        }
         if (subtitle != null || state == AssistantState.IDLE) {
             _subtitle.value = subtitle
         }
@@ -85,8 +104,40 @@ object OverlayBridge {
         _subtitle.value = text
     }
 
+    /**
+     * Shows a transient overlay message/subtitle even when MainActivity is in background.
+     */
+    fun showOverlayMessage(message: String) {
+        val clean = message.trim()
+        if (clean.isNotEmpty()) {
+            _subtitle.value = clean
+        }
+    }
+
     fun updateVoiceLevel(level: Float) {
         _voiceLevel.value = level.coerceIn(0f, 1f)
+    }
+
+    fun updateAnnotationStyle(
+        textColor: String? = null,
+        bgColor: String? = null,
+        accentColor: String? = null
+    ) {
+        if (!textColor.isNullOrBlank()) _annotationTextColor.value = textColor.trim()
+        if (!bgColor.isNullOrBlank()) _annotationBgColor.value = bgColor.trim()
+        if (!accentColor.isNullOrBlank()) _annotationAccentColor.value = accentColor.trim()
+    }
+
+    /**
+     * Updates pause state from the orchestrator without firing [onPauseToggled] back into it.
+     */
+    fun setPausedFromOrchestrator(paused: Boolean) {
+        _isPaused.value = paused
+        if (paused && _assistantState.value != AssistantState.IDLE) {
+            _assistantState.value = AssistantState.PAUSED
+        } else if (!paused && _assistantState.value == AssistantState.PAUSED) {
+            _assistantState.value = AssistantState.IDLE
+        }
     }
 
     fun showAnnotation(annotation: OverlayAnnotation) {
@@ -189,6 +240,11 @@ object OverlayBridge {
 
     internal fun setPaused(paused: Boolean) {
         _isPaused.value = paused
+        if (paused) {
+            _assistantState.value = AssistantState.PAUSED
+        } else if (_assistantState.value == AssistantState.PAUSED) {
+            _assistantState.value = AssistantState.IDLE
+        }
         _pauseToggledEvents.tryEmit(paused)
         onPauseToggled?.invoke(paused)
     }
@@ -203,6 +259,12 @@ object OverlayBridge {
         if (trimmed.isEmpty()) return
         _textSubmitEvents.tryEmit(trimmed)
         onTextSubmit?.invoke(trimmed)
+    }
+
+    internal fun emitCorrectSubmit(text: String) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return
+        onCorrectSubmit?.invoke(trimmed)
     }
 
     internal fun emitStopRequested() {

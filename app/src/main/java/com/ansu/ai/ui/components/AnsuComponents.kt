@@ -128,6 +128,7 @@ fun assistantStateColor(state: AssistantState): Color = when (state) {
     AssistantState.THINKING -> AnsuColors.NeuralViolet
     AssistantState.ACTING -> Color(0xFF38BDF8)
     AssistantState.SPEAKING -> AnsuColors.SignalMint
+    AssistantState.PAUSED -> Color(0xFF67E8F9)
     AssistantState.AWAITING_APPROVAL -> AnsuColors.SignalAmber
     AssistantState.ERROR -> AnsuColors.SignalRose
 }
@@ -138,6 +139,7 @@ fun assistantStateLabel(state: AssistantState): String = when (state) {
     AssistantState.THINKING -> "Thinking"
     AssistantState.ACTING -> "Acting"
     AssistantState.SPEAKING -> "Speaking"
+    AssistantState.PAUSED -> "PAUSED"
     AssistantState.AWAITING_APPROVAL -> "Approval"
     AssistantState.ERROR -> "Error"
 }
@@ -156,6 +158,7 @@ fun roleColor(role: AgentRole): Color = when (role) {
     AgentRole.CODER -> AnsuColors.SignalMint
     AgentRole.MEMORY -> Color(0xFFE879F9)
     AgentRole.PHONE -> Color(0xFF60A5FA)
+    AgentRole.FILES -> Color(0xFF2DD4BF)
     AgentRole.SAFETY -> AnsuColors.SignalAmber
 }
 

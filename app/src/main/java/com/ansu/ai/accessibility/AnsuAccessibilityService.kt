@@ -18,6 +18,7 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import com.ansu.ai.capture.ScreenCaptureService
 import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.model.ScreenSnapshot
 import com.ansu.ai.core.model.UiNodeInfo
@@ -49,6 +50,14 @@ object ScreenControllerHolder : ScreenController {
 
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
+
+    @Volatile
+    var actionSpeed: Float = 1.0f
+        private set
+
+    fun setActionSpeed(speed: Float) {
+        actionSpeed = speed.coerceIn(0.5f, 2.0f)
+    }
 
     @Volatile
     private var serviceInstance: AnsuAccessibilityService? = null
@@ -332,7 +341,18 @@ class AnsuAccessibilityService : AccessibilityService() {
             recycleQuietly(root)
         }
 
-        val screenshotBase64 = if (includeScreenshot) captureScreenshotBase64() else null
+        val screenshotBase64 = if (includeScreenshot) {
+            val captureHolder = ScreenCaptureService.holder
+            val liveFrame = captureHolder.latestFrameBase64.value
+            val frameAgeMs = System.currentTimeMillis() - captureHolder.lastFrameTimestampMs.value
+            if (captureHolder.isCapturing.value && !liveFrame.isNullOrEmpty() && frameAgeMs in 0L until LIVE_FRAME_MAX_AGE_MS) {
+                liveFrame
+            } else {
+                captureScreenshotBase64()
+            }
+        } else {
+            null
+        }
         val summary = buildSummary(rootPackage, lastActivityName, extractedNodes)
 
         return ScreenSnapshot(
@@ -419,15 +439,20 @@ class AnsuAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun scaleDuration(baseMs: Long): Long {
+        val speed = ScreenControllerHolder.actionSpeed.coerceIn(0.5f, 2.0f)
+        return (baseMs / speed).toLong().coerceIn(80L, 1800L)
+    }
+
     internal suspend fun tapInternal(x: Float, y: Float): Boolean {
         val (cx, cy) = clampToScreen(x, y)
         val path = Path().apply { moveTo(cx, cy) }
-        return dispatchPathGesture(path, durationMs = 80L)
+        return dispatchPathGesture(path, durationMs = scaleDuration(100L))
     }
 
     internal suspend fun longPressInternal(x: Float, y: Float, durationMs: Long): Boolean {
         val (cx, cy) = clampToScreen(x, y)
-        val clampedDuration = durationMs.coerceIn(300L, 4000L)
+        val clampedDuration = scaleDuration(durationMs.coerceIn(300L, 1800L))
         val path = Path().apply { moveTo(cx, cy) }
         return dispatchPathGesture(path, durationMs = clampedDuration)
     }
@@ -445,7 +470,7 @@ class AnsuAccessibilityService : AccessibilityService() {
             moveTo(sx, sy)
             lineTo(ex, ey)
         }
-        return dispatchPathGesture(path, durationMs = durationMs.coerceIn(100L, 2500L))
+        return dispatchPathGesture(path, durationMs = scaleDuration(durationMs.coerceIn(100L, 1800L)))
     }
 
     internal suspend fun scrollInternal(direction: String): Boolean {
@@ -907,6 +932,7 @@ class AnsuAccessibilityService : AccessibilityService() {
         private const val MAX_SCREENSHOT_WIDTH_PX = 720
         private const val SCREENSHOT_JPEG_QUALITY = 65
         private const val SCREENSHOT_TIMEOUT_MS = 5000L
+        private const val LIVE_FRAME_MAX_AGE_MS = 5000L
         private const val GESTURE_TIMEOUT_BUFFER_MS = 2500L
 
         val controller: ScreenController

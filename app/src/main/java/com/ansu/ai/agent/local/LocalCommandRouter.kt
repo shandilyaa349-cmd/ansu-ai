@@ -42,8 +42,12 @@ class LocalCommandRouter {
 
         return tryHelp(cleaned)
             ?: tryTimeOrDate(cleaned)
+            ?: tryAnnotationStyle(cleaned, requestId)
+            ?: tryActionSpeed(cleaned, requestId)
+            ?: tryFiles(originalCleaned, cleaned, requestId)
             ?: tryMemory(originalCleaned, cleaned, requestId)
             ?: tryOverlay(cleaned, requestId)
+            ?: tryWorkflowChain(originalCleaned, cleaned, requestId)
             ?: tryBuildApp(originalCleaned, cleaned, requestId)
             ?: tryBrowser(originalCleaned, cleaned, requestId)
             ?: tryComms(originalCleaned, cleaned, requestId)
@@ -53,7 +57,7 @@ class LocalCommandRouter {
             ?: LocalRouteResult(
                 toolCalls = emptyList(),
                 spokenReply = "I'm in offline mode and not sure how to do that yet. Try \"open YouTube\", \"set a timer for 5 minutes\", \"build a todo app\", or add a free Gemini, Groq, or OpenRouter key in Settings.",
-                directAnswer = "I'm currently running offline and couldn't match \"$text\" to a local action.\n\nTry:\n• \"Open YouTube\" or \"Turn on flashlight\"\n• \"Set alarm for 7:30 am\" or \"Set timer for 5 minutes\"\n• \"What's on my screen\" or \"Scroll down\"\n• \"Search for Kotlin tutorials\"\n• \"Build a calculator app\"\n• \"Remember that I prefer dark mode\"",
+                directAnswer = "I'm currently running offline and couldn't match \"$text\" to a local action.\n\nTry:\n• \"Open YouTube and search for lo-fi\"\n• \"Open Chrome and go to wikipedia.org\"\n• \"List files\" or \"Create folder notes\"\n• \"Change annotation color to green\" or \"Slow down\"\n• \"Turn on flashlight\" or \"Set alarm for 7:30 am\"\n• \"Build a calculator app\" or \"Remember that I prefer dark mode\"",
                 matched = false
             )
     }
@@ -64,9 +68,10 @@ class LocalCommandRouter {
         ) {
             val answer = buildString {
                 append("Here's what I can do right away (even offline!):\n")
-                append("• **Apps:** \"Open YouTube\", \"Launch WhatsApp\", \"List apps\"\n")
+                append("• **Apps & Chains:** \"Open YouTube and search for music\", \"Open Chrome and go to example.com\", \"Open Settings\"\n")
                 append("• **Screen:** \"What's on my screen\", \"Scroll down\", \"Tap Login\", \"Go back\", \"Go home\"\n")
-                append("• **Overlay:** \"Start floating orb\", \"Highlight Submit\", \"Clear annotations\"\n")
+                append("• **Overlay & Speed:** \"Start floating orb\", \"Change annotation color to green\", \"Slow down\", \"Set speed to 1.5\"\n")
+                append("• **Files:** \"List files\", \"Create folder docs\", \"Search files for report\", \"Read file welcome.txt\", \"Delete file old.txt\"\n")
                 append("• **Phone:** \"Turn on flashlight\", \"Battery level\", \"Set alarm for 7:30 am\", \"Set timer for 5 minutes\", \"Volume up\"\n")
                 append("• **Comms (asks permission):** \"Call 9876543210\", \"Text 9876543210 on my way\", \"Email alice@example.com Hi\"\n")
                 append("• **Web:** \"Search for weather\", \"Go to wikipedia.org\"\n")
@@ -76,7 +81,7 @@ class LocalCommandRouter {
             }
             return LocalRouteResult(
                 toolCalls = emptyList(),
-                spokenReply = "I can open apps, read and control your screen, set alarms and timers, browse the web, build working web apps in Code Studio, and remember notes for you.",
+                spokenReply = "I can open apps, chain workflows, read and control your screen, manage workspace files, customize annotations and speed, browse the web, build apps in Code Studio, and remember notes.",
                 directAnswer = answer
             )
         }
@@ -165,6 +170,292 @@ class LocalCommandRouter {
         }
     }
 
+    private fun tryAnnotationStyle(lower: String, requestId: String): LocalRouteResult? {
+        // Background presets: "annotation background dark/light/obsidian"
+        val bgMatch = Regex("\\bannotation(?:s)?\\s+(?:background|bg)\\s+(?:to\\s+)?(dark|light|obsidian|midnight)\\b").find(lower)
+        if (bgMatch != null) {
+            val preset = bgMatch.groupValues[1]
+            val (bgHex, textHex) = when (preset) {
+                "light" -> "#F0F8FAFF" to "#0F172A"
+                else -> "#E60F1420" to "#E6FBFF"
+            }
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(
+                        requestId,
+                        "configure_annotations",
+                        buildJsonObject {
+                            put("bg_color", bgHex)
+                            put("text_color", textHex)
+                        }
+                    )
+                ),
+                spokenReply = "Updated annotation background to $preset."
+            )
+        }
+
+        // Text color: "change annotation text color to white"
+        val textMatch = Regex("\\bannotation(?:s)?\\s+text\\s+(?:color\\s+)?(?:to\\s+)?(green|blue|cyan|purple|violet|red|orange|yellow|white|pink|black)\\b").find(lower)
+        if (textMatch != null) {
+            val colorName = textMatch.groupValues[1]
+            val hex = colorNameToHex(colorName) ?: return null
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(requestId, "configure_annotations", buildJsonObject { put("text_color", hex) })
+                ),
+                spokenReply = "Changed annotation text color to $colorName."
+            )
+        }
+
+        // Accent color: "change annotation color to green"
+        val accentMatch = Regex("\\b(?:change|set|make)\\s+(?:the\\s+)?annotation(?:s)?\\s+(?:accent\\s+)?color\\s+(?:to\\s+)?(green|blue|cyan|purple|violet|red|orange|yellow|white|pink)\\b")
+            .find(lower)
+            ?: Regex("\\bannotation(?:s)?\\s+(?:color\\s+)?(green|blue|cyan|purple|violet|red|orange|yellow|white|pink)\\b").find(lower)
+        if (accentMatch != null) {
+            val colorName = accentMatch.groupValues[1]
+            val hex = colorNameToHex(colorName) ?: return null
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(requestId, "configure_annotations", buildJsonObject { put("accent_color", hex) })
+                ),
+                spokenReply = "Changed annotation color to $colorName."
+            )
+        }
+
+        return null
+    }
+
+    private fun tryActionSpeed(lower: String, requestId: String): LocalRouteResult? {
+        val explicit = Regex("\\b(?:set\\s+)?(?:action\\s+)?speed\\s+(?:to\\s+)?(\\d+(?:\\.\\d+)?)x?\\b").find(lower)
+        if (explicit != null) {
+            val parsed = explicit.groupValues[1].toFloatOrNull() ?: return null
+            val clamped = parsed.coerceIn(0.5f, 2.0f)
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "set_action_speed", buildJsonObject { put("speed", clamped) })),
+                spokenReply = "Setting action speed to ${"%.1f".format(clamped)}x."
+            )
+        }
+
+        return when {
+            Regex("\\b(slow down|slower|go slower|move slower)\\b").containsMatchIn(lower) ->
+                LocalRouteResult(
+                    toolCalls = listOf(call(requestId, "set_action_speed", buildJsonObject { put("speed", 0.7f) })),
+                    spokenReply = "Slowing down actions so you can follow along."
+                )
+
+            Regex("\\b(speed up|faster|go faster|move faster)\\b").containsMatchIn(lower) ->
+                LocalRouteResult(
+                    toolCalls = listOf(call(requestId, "set_action_speed", buildJsonObject { put("speed", 1.5f) })),
+                    spokenReply = "Speeding up actions."
+                )
+
+            Regex("\\b(normal speed|default speed|reset speed)\\b").containsMatchIn(lower) ->
+                LocalRouteResult(
+                    toolCalls = listOf(call(requestId, "set_action_speed", buildJsonObject { put("speed", 1.0f) })),
+                    spokenReply = "Resetting action speed to normal."
+                )
+
+            else -> null
+        }
+    }
+
+    private fun tryFiles(original: String, lower: String, requestId: String): LocalRouteResult? {
+        val listInMatch = Regex("^(?:list|show|browse)\\s+files\\s+in\\s+(.+)$", RegexOption.IGNORE_CASE).find(original)
+        if (listInMatch != null) {
+            val dir = listInMatch.groupValues[1].trim().trimEnd('.')
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_list", buildJsonObject { put("path", dir) })),
+                spokenReply = "Listing files in $dir."
+            )
+        }
+        if (Regex("^(?:list|show|browse)\\s+(?:my\\s+|workspace\\s+)?files$").matches(lower)) {
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_list")),
+                spokenReply = "Listing your workspace files."
+            )
+        }
+
+        val mkdirMatch = Regex("^(?:create|make|new)\\s+(?:a\\s+)?(?:folder|directory)\\s+(?:called\\s+|named\\s+)?(.+)$|^mkdir\\s+(.+)$", RegexOption.IGNORE_CASE)
+            .find(original)
+        if (mkdirMatch != null) {
+            val path = (mkdirMatch.groupValues[1].ifBlank { mkdirMatch.groupValues[2] }).trim().trimEnd('.')
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_mkdir", buildJsonObject { put("path", path) })),
+                spokenReply = "Creating folder $path."
+            )
+        }
+
+        val searchMatch = Regex("^(?:search|find)\\s+files?\\s+(?:for\\s+|matching\\s+|named\\s+)?(.+)$", RegexOption.IGNORE_CASE)
+            .find(original)
+        if (searchMatch != null) {
+            val query = searchMatch.groupValues[1].trim().trimEnd('.')
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_search", buildJsonObject { put("query", query) })),
+                spokenReply = "Searching workspace files for $query."
+            )
+        }
+
+        val readMatch = Regex("^(?:read|open|show|view)\\s+file\\s+(.+)$", RegexOption.IGNORE_CASE).find(original)
+        if (readMatch != null) {
+            val path = readMatch.groupValues[1].trim().trimEnd('.')
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_read", buildJsonObject { put("path", path) })),
+                spokenReply = "Reading $path."
+            )
+        }
+
+        val deleteMatch = Regex("^(?:delete|remove)\\s+file\\s+(.+)$", RegexOption.IGNORE_CASE).find(original)
+        if (deleteMatch != null) {
+            val path = deleteMatch.groupValues[1].trim().trimEnd('.')
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_delete", buildJsonObject { put("path", path) })),
+                spokenReply = "I'll ask for your approval before deleting $path."
+            )
+        }
+
+        return null
+    }
+
+    private fun tryWorkflowChain(original: String, lower: String, requestId: String): LocalRouteResult? {
+        // 1. "open browser and search for <q>"
+        val browserSearchChain = Regex(
+            "^(?:open|launch)\\s+(?:the\\s+)?browser\\s+and\\s+(?:search(?:\\s+for)?|google|look\\s+up)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (browserSearchChain != null) {
+            val query = browserSearchChain.groupValues[1].trim()
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "browser_search", buildJsonObject { put("query", query) })),
+                spokenReply = "Opening the browser and searching for $query.",
+                suggestedTab = MainTab.BROWSER
+            )
+        }
+
+        // 2. "open chrome and go to <url>"
+        val appNavChain = Regex(
+            "^(?:open|launch)\\s+(chrome|firefox|brave|edge|browser)\\s+and\\s+(?:go\\s+to|navigate\\s+to|open|visit)\\s+(\\S+)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (appNavChain != null) {
+            val app = appNavChain.groupValues[1].trim()
+            val rawTarget = appNavChain.groupValues[2].trim().trimEnd('.')
+            val url = if (rawTarget.startsWith("http://") || rawTarget.startsWith("https://")) rawTarget else "https://$rawTarget"
+            return if (app.equals("browser", ignoreCase = true)) {
+                LocalRouteResult(
+                    toolCalls = listOf(call(requestId, "browser_navigate", buildJsonObject { put("url", url) })),
+                    spokenReply = "Opening $rawTarget in the built-in browser.",
+                    suggestedTab = MainTab.BROWSER
+                )
+            } else {
+                LocalRouteResult(
+                    toolCalls = listOf(
+                        call(requestId, "open_app", buildJsonObject { put("app", app) }),
+                        call(requestId, "open_url", buildJsonObject { put("url", url) })
+                    ),
+                    spokenReply = "Opening $app and navigating to $rawTarget."
+                )
+            }
+        }
+
+        // 3. "open youtube and search for <q>" (or any app + search)
+        val appSearchChain = Regex(
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+(?:search(?:\\s+for)?|find)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (appSearchChain != null) {
+            val app = appSearchChain.groupValues[1].trim()
+            val query = appSearchChain.groupValues[2].trim()
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(requestId, "open_app", buildJsonObject { put("app", app) }),
+                    call(requestId, "click_text", buildJsonObject { put("text", "Search") }),
+                    call(
+                        requestId,
+                        "type_text",
+                        buildJsonObject {
+                            put("text", query)
+                            put("submit", true)
+                        }
+                    )
+                ),
+                spokenReply = "Opening $app and searching for $query."
+            )
+        }
+
+        // 4. "open <app> and scroll down/up/left/right"
+        val appScrollChain = Regex(
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+scroll\\s+(down|up|left|right)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (appScrollChain != null) {
+            val app = appScrollChain.groupValues[1].trim()
+            val dir = appScrollChain.groupValues[2].lowercase(Locale.ROOT)
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(requestId, "open_app", buildJsonObject { put("app", app) }),
+                    call(requestId, "scroll_screen", buildJsonObject { put("direction", dir) })
+                ),
+                spokenReply = "Opening $app and scrolling $dir."
+            )
+        }
+
+        // 5. "open <app> and tap/click <target>"
+        val appTapChain = Regex(
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+(?:tap|click)(?:\\s+on)?\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (appTapChain != null) {
+            val app = appTapChain.groupValues[1].trim()
+            val target = appTapChain.groupValues[2].trim()
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(requestId, "open_app", buildJsonObject { put("app", app) }),
+                    call(requestId, "click_text", buildJsonObject { put("text", target) })
+                ),
+                spokenReply = "Opening $app and tapping $target."
+            )
+        }
+
+        // 6. "open <app> and read screen"
+        val appReadChain = Regex(
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+(?:read|inspect|describe)\\s+(?:the\\s+|my\\s+)?screen$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        if (appReadChain != null) {
+            val app = appReadChain.groupValues[1].trim()
+            return LocalRouteResult(
+                toolCalls = listOf(
+                    call(requestId, "open_app", buildJsonObject { put("app", app) }),
+                    call(requestId, "read_screen")
+                ),
+                spokenReply = "Opening $app and reading the screen."
+            )
+        }
+
+        // 7. "build a <type> app and preview it"
+        if (lower.contains("and preview") || lower.contains("and open preview")) {
+            val stripped = original.replace(Regex("\\s+and\\s+(?:open\\s+)?preview(?:\\s+it)?$", RegexOption.IGNORE_CASE), "").trim()
+            val built = tryBuildApp(stripped, stripped.lowercase(Locale.ROOT), requestId)
+            if (built != null) return built
+        }
+
+        return null
+    }
+
+    private fun colorNameToHex(name: String): String? = when (name.lowercase(Locale.ROOT)) {
+        "green" -> "#10B981"
+        "blue" -> "#3B82F6"
+        "cyan" -> "#00E5FF"
+        "purple", "violet" -> "#8B5CF6"
+        "red" -> "#EF4444"
+        "orange" -> "#F97316"
+        "yellow" -> "#FACC15"
+        "white" -> "#F8FAFC"
+        "pink" -> "#EC4899"
+        "black" -> "#0F172A"
+        else -> null
+    }
+
     private fun tryBuildApp(original: String, lower: String, requestId: String): LocalRouteResult? {
         if (Regex("^(?:open|show|go to)\\s+(?:code\\s+)?studio$|^list\\s+projects$").matches(lower)) {
             return LocalRouteResult(
@@ -178,7 +469,7 @@ class LocalCommandRouter {
             "^(?:build|create|make|generate|code)\\s+(?:me\\s+)?(?:a|an)?\\s*(.+?)(?:\\s+(?:web\\s+)?(?:app|website|page|project|game|tool))?(?:\\s+called\\s+(.+))?$",
             RegexOption.IGNORE_CASE
         )
-        val hasAppKeyword = Regex("\\b(app|website|web app|game|calculator|todo|to-do|pomodoro|notes|portfolio|landing page|dashboard|project)\\b")
+        val hasAppKeyword = Regex("\\b(app|website|web app|game|calculator|todo|to-do|pomodoro|notes|portfolio|landing page|dashboard|project|python|compose)\\b")
             .containsMatchIn(lower)
         if (!hasAppKeyword) return null
 
@@ -190,11 +481,13 @@ class LocalCommandRouter {
             lower.contains("calculator") || lower.contains("calc") -> "calculator" to "Smart Calculator"
             lower.contains("todo") || lower.contains("to-do") || lower.contains("task") -> "todo" to "Task Flow"
             lower.contains("game") || lower.contains("snake") || lower.contains("tic tac") -> "game" to "Arcade Game"
-            lower.contains("pomodoro") || lower.contains("focus timer") -> "pomodoro" to "Focus Timer"
-            lower.contains("note") -> "notes" to "Quick Notes"
-            lower.contains("portfolio") || lower.contains("landing") -> "portfolio" to "Portfolio Site"
-            lower.contains("dashboard") -> "dashboard" to "Live Dashboard"
-            else -> "webapp" to descriptor
+            lower.contains("python") || lower.contains("cli") -> "python_cli" to "Python CLI"
+            lower.contains("compose") || lower.contains("android") -> "android_compose" to "Compose App"
+            lower.contains("pomodoro") || lower.contains("focus timer") -> "web_app" to "Focus Timer"
+            lower.contains("note") -> "web_app" to "Quick Notes"
+            lower.contains("portfolio") || lower.contains("landing") -> "web_app" to "Portfolio Site"
+            lower.contains("dashboard") -> "web_app" to "Live Dashboard"
+            else -> "web_app" to descriptor
                 .replace(Regex("\\b(web|simple|new|cool|nice)\\b", RegexOption.IGNORE_CASE), "")
                 .trim()
                 .replaceFirstChar { if (it.isLowerCase()) it.titlecase(Locale.getDefault()) else it.toString() }

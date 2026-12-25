@@ -10,6 +10,7 @@ enum class AssistantState {
     SPEAKING,
     ACTING,
     AWAITING_APPROVAL,
+    PAUSED,
     ERROR
 }
 
@@ -85,7 +86,13 @@ data class AiSettings(
     val autonomyMode: AutonomyMode = AutonomyMode.BALANCED,
     val autoMemory: Boolean = true,
     val maxSteps: Int = 12,
-    val systemPersona: String = DEFAULT_SYSTEM_PERSONA
+    val systemPersona: String = DEFAULT_SYSTEM_PERSONA,
+    val actionSpeed: Float = 1.0f,
+    val continuousScreenWatch: Boolean = true,
+    val screenWatchIntervalMs: Long = 1200L,
+    val annotationTextColor: String = "#E6FBFF",
+    val annotationBgColor: String = "#E60F1420",
+    val annotationAccentColor: String = "#00E5FF"
 ) {
     companion object {
         const val DEFAULT_SYSTEM_PERSONA =
@@ -138,7 +145,8 @@ enum class AnnotationKind {
     RECT,
     ARROW,
     LABEL,
-    RIPPLE
+    RIPPLE,
+    CURSOR
 }
 
 @Serializable
@@ -164,6 +172,7 @@ enum class AgentRole {
     CODER,
     MEMORY,
     PHONE,
+    FILES,
     SAFETY
 }
 
@@ -330,7 +339,17 @@ data class PermissionStatus(
     val microphoneGranted: Boolean = false,
     val notificationsGranted: Boolean = false,
     val batteryOptimizationIgnored: Boolean = false,
-    val screenCaptureReady: Boolean = false
+    val screenCaptureReady: Boolean = false,
+    val mediaProjectionActive: Boolean = false
+)
+
+@Serializable
+data class WorkspaceFileInfo(
+    val path: String,
+    val name: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val modifiedMs: Long
 )
 
 @Serializable
@@ -351,6 +370,11 @@ sealed interface AgentEvent {
     data class StepUpdated(val step: AgentStep) : AgentEvent
     data class ApprovalRequired(val request: ApprovalRequest) : AgentEvent
     data class AnnotationRequested(val annotations: List<OverlayAnnotation>) : AgentEvent
+    data class AnnotationStyleChanged(
+        val textColor: String? = null,
+        val bgColor: String? = null,
+        val accentColor: String? = null
+    ) : AgentEvent
     data object AnnotationCleared : AgentEvent
     data class NavigateTab(val tab: MainTab) : AgentEvent
     data class ErrorEvent(val message: String, val requestId: String? = null) : AgentEvent

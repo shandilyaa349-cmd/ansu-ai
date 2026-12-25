@@ -29,8 +29,9 @@ import kotlin.math.min
 import kotlin.math.sin
 
 /**
- * Draws non-interactive animated annotations (circles, rectangles, arrows, labels, tap ripples)
- * directly over other apps using [WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY].
+ * Draws non-interactive animated annotations (circles, rectangles, arrows, labels, tap ripples,
+ * and virtual AI cursor pointers) directly over other apps using
+ * [WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY].
  * Silently no-ops when overlay permission is not granted.
  */
 class AnnotationOverlayManager(private val context: Context) {
@@ -47,11 +48,21 @@ class AnnotationOverlayManager(private val context: Context) {
     private var canvasView: AnnotationCanvasView? = null
     private var isAttached: Boolean = false
 
+    @Volatile
+    private var styleTextColor: Int = DEFAULT_TEXT_COLOR
+
+    @Volatile
+    private var styleBgColor: Int = DEFAULT_BG_COLOR
+
+    @Volatile
+    private var styleAccentColor: Int = DEFAULT_ACCENT_COLOR
+
     private data class ActiveEntry(
         val annotation: OverlayAnnotation,
         val createdAtMs: Long,
         val expireAtMs: Long,
-        val colorInt: Int
+        val colorInt: Int,
+        val usesCustomAccent: Boolean
     )
 
     private val pruneRunnable = object : Runnable {
@@ -78,6 +89,29 @@ class AnnotationOverlayManager(private val context: Context) {
         }
     }
 
+    /**
+     * Dynamically updates pill text, pill background, and default accent colors.
+     * Malformed hex strings are safely ignored.
+     */
+    fun updateStyle(
+        textColorHex: String? = null,
+        bgColorHex: String? = null,
+        accentColorHex: String? = null
+    ) {
+        mainHandler.post {
+            if (!textColorHex.isNullOrBlank()) {
+                parseSafeColorOrNull(textColorHex)?.let { styleTextColor = it }
+            }
+            if (!bgColorHex.isNullOrBlank()) {
+                parseSafeColorOrNull(bgColorHex)?.let { styleBgColor = it }
+            }
+            if (!accentColorHex.isNullOrBlank()) {
+                parseSafeColorOrNull(accentColorHex)?.let { styleAccentColor = it }
+            }
+            canvasView?.invalidate()
+        }
+    }
+
     fun showAnnotation(annotation: OverlayAnnotation) {
         showAnnotations(listOf(annotation))
     }
@@ -89,11 +123,21 @@ class AnnotationOverlayManager(private val context: Context) {
             val now = SystemClock.elapsedRealtime()
             for (item in annotations) {
                 val duration = item.durationMs.coerceIn(300L, 30_000L)
+                val normalizedHex = item.colorHex.trim().uppercase()
+                val explicitCustom = normalizedHex.isNotEmpty() &&
+                    normalizedHex != "#22D3EE" &&
+                    normalizedHex != "#00E5FF"
+                val parsed = if (explicitCustom) {
+                    parseSafeColorOrNull(item.colorHex) ?: styleAccentColor
+                } else {
+                    styleAccentColor
+                }
                 entries[item.id] = ActiveEntry(
                     annotation = item,
                     createdAtMs = now,
                     expireAtMs = now + duration,
-                    colorInt = parseSafeColor(item.colorHex)
+                    colorInt = parsed,
+                    usesCustomAccent = explicitCustom
                 )
             }
             publishActiveList()
@@ -169,8 +213,8 @@ class AnnotationOverlayManager(private val context: Context) {
         isAttached = false
     }
 
-    private fun parseSafeColor(hex: String): Int {
-        return runCatching { Color.parseColor(hex) }.getOrDefault(DEFAULT_ACCENT)
+    private fun parseSafeColorOrNull(hex: String): Int? {
+        return runCatching { Color.parseColor(hex.trim()) }.getOrNull()
     }
 
     private inner class AnnotationCanvasView(context: Context) : View(context) {
@@ -199,18 +243,19 @@ class AnnotationOverlayManager(private val context: Context) {
         }
 
         private val labelTextPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.WHITE
+            color = DEFAULT_TEXT_COLOR
             textSize = 13f * sp
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
         }
 
         private val pillBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(228, 15, 23, 42)
+            color = DEFAULT_BG_COLOR
             style = Paint.Style.FILL
         }
 
         private val tempRect = RectF()
         private val arrowPath = Path()
+        private val cursorPath = Path()
         private var animScheduled = false
 
         fun restartAnimation() {
@@ -255,12 +300,14 @@ class AnnotationOverlayManager(private val context: Context) {
                 if (alpha <= 1) continue
 
                 val item = entry.annotation
+                val resolvedColor = if (entry.usesCustomAccent) entry.colorInt else styleAccentColor
                 when (item.kind) {
-                    AnnotationKind.CIRCLE -> drawCircleAnnotation(canvas, item, entry.colorInt, easedEnter, elapsedMs, alpha)
-                    AnnotationKind.RECT -> drawRectAnnotation(canvas, item, entry.colorInt, easedEnter, alpha)
-                    AnnotationKind.ARROW -> drawArrowAnnotation(canvas, item, entry.colorInt, easedEnter, alpha)
-                    AnnotationKind.LABEL -> drawLabelPill(canvas, item.label, item.x, item.y, entry.colorInt, alpha)
-                    AnnotationKind.RIPPLE -> drawRippleAnnotation(canvas, item, entry.colorInt, elapsedMs / totalMs, alpha)
+                    AnnotationKind.CIRCLE -> drawCircleAnnotation(canvas, item, resolvedColor, easedEnter, elapsedMs, alpha)
+                    AnnotationKind.RECT -> drawRectAnnotation(canvas, item, resolvedColor, easedEnter, alpha)
+                    AnnotationKind.ARROW -> drawArrowAnnotation(canvas, item, resolvedColor, easedEnter, alpha)
+                    AnnotationKind.LABEL -> drawLabelPill(canvas, item.label, item.x, item.y, resolvedColor, alpha)
+                    AnnotationKind.RIPPLE -> drawRippleAnnotation(canvas, item, resolvedColor, elapsedMs / totalMs, alpha)
+                    AnnotationKind.CURSOR -> drawCursorAnnotation(canvas, item, resolvedColor, easedEnter, elapsedMs, totalMs, alpha)
                 }
             }
         }
@@ -330,20 +377,15 @@ class AnnotationOverlayManager(private val context: Context) {
             strokePaint.strokeWidth = 2.6f * dp
             canvas.drawRoundRect(tempRect, corner, corner, strokePaint)
 
-            // Crisp corner accent brackets for a clean HUD highlight.
             val bracket = min(16f * dp, min(halfW, halfH) * 0.55f)
             strokePaint.strokeWidth = 4f * dp
-            strokePaint.color = withAlpha(Color.WHITE, (alpha * 0.9f).toInt())
-            // Top-left
+            strokePaint.color = withAlpha(styleTextColor, (alpha * 0.92f).toInt())
             canvas.drawLine(tempRect.left, tempRect.top + bracket, tempRect.left, tempRect.top, strokePaint)
             canvas.drawLine(tempRect.left, tempRect.top, tempRect.left + bracket, tempRect.top, strokePaint)
-            // Top-right
             canvas.drawLine(tempRect.right - bracket, tempRect.top, tempRect.right, tempRect.top, strokePaint)
             canvas.drawLine(tempRect.right, tempRect.top, tempRect.right, tempRect.top + bracket, strokePaint)
-            // Bottom-left
             canvas.drawLine(tempRect.left, tempRect.bottom - bracket, tempRect.left, tempRect.bottom, strokePaint)
             canvas.drawLine(tempRect.left, tempRect.bottom, tempRect.left + bracket, tempRect.bottom, strokePaint)
-            // Bottom-right
             canvas.drawLine(tempRect.right - bracket, tempRect.bottom, tempRect.right, tempRect.bottom, strokePaint)
             canvas.drawLine(tempRect.right, tempRect.bottom - bracket, tempRect.right, tempRect.bottom, strokePaint)
 
@@ -376,7 +418,6 @@ class AnnotationOverlayManager(private val context: Context) {
             strokePaint.strokeWidth = 3.2f * dp
             canvas.drawLine(startX, startY, curX, curY, strokePaint)
 
-            // Arrowhead at animated tip.
             val dx = targetX - startX
             val dy = targetY - startY
             if (dx * dx + dy * dy > 16f) {
@@ -399,8 +440,7 @@ class AnnotationOverlayManager(private val context: Context) {
                 canvas.drawPath(arrowPath, fillPaint)
             }
 
-            // Origin dot.
-            fillPaint.color = withAlpha(Color.WHITE, alpha)
+            fillPaint.color = withAlpha(styleTextColor, alpha)
             canvas.drawCircle(startX, startY, 4.5f * dp, fillPaint)
 
             if (item.label.isNotBlank()) {
@@ -418,30 +458,78 @@ class AnnotationOverlayManager(private val context: Context) {
             val clamped = progress.coerceIn(0f, 1f)
             val maxRadius = if (item.width > 0f) item.width else 56f * dp
 
-            // Outer expanding ring.
             val r1 = maxRadius * (0.25f + 0.95f * clamped)
             val a1 = ((1f - clamped) * alpha).toInt().coerceIn(0, 255)
             strokePaint.color = withAlpha(color, a1)
             strokePaint.strokeWidth = (3.5f * (1f - clamped * 0.5f)) * dp
             canvas.drawCircle(item.x, item.y, r1, strokePaint)
 
-            // Secondary trailing ring.
             val p2 = ((clamped - 0.18f) / 0.82f).coerceIn(0f, 1f)
             if (p2 > 0f) {
                 val r2 = maxRadius * (0.2f + 0.72f * p2)
                 val a2 = ((1f - p2) * alpha * 0.75f).toInt().coerceIn(0, 255)
-                strokePaint.color = withAlpha(Color.WHITE, a2)
+                strokePaint.color = withAlpha(styleTextColor, a2)
                 strokePaint.strokeWidth = 2f * dp
                 canvas.drawCircle(item.x, item.y, r2, strokePaint)
             }
 
-            // Brief center tap dot.
             val dotAlpha = ((1f - clamped).coerceAtLeast(0f) * alpha).toInt()
             fillPaint.color = withAlpha(color, (dotAlpha * 0.65f).toInt())
             canvas.drawCircle(item.x, item.y, 10f * dp * (1f - clamped * 0.4f), fillPaint)
 
             if (item.label.isNotBlank()) {
                 drawLabelPill(canvas, item.label, item.x, item.y - maxRadius * 0.7f - 18f * dp, color, alpha)
+            }
+        }
+
+        private fun drawCursorAnnotation(
+            canvas: Canvas,
+            item: OverlayAnnotation,
+            color: Int,
+            enter: Float,
+            elapsedMs: Float,
+            totalMs: Float,
+            alpha: Int
+        ) {
+            // Optional smooth glide from (x2, y2) into (x, y) if an origin is supplied
+            val hasOrigin = item.x2 != 0f || item.y2 != 0f
+            val tipX = if (hasOrigin) item.x2 + (item.x - item.x2) * enter else item.x
+            val tipY = if (hasOrigin) item.y2 + (item.y - item.y2) * enter else item.y
+
+            // Subtle trailing glow ring under the virtual cursor tip
+            val trailProgress = (elapsedMs / max(550f, totalMs * 0.85f)).coerceIn(0f, 1f)
+            val burstR = (10f + 30f * trailProgress) * dp
+            val burstAlpha = ((1f - trailProgress) * alpha * 0.78f).toInt().coerceIn(0, 255)
+            strokePaint.color = withAlpha(color, burstAlpha)
+            strokePaint.strokeWidth = 2.6f * dp
+            canvas.drawCircle(tipX, tipY, burstR, strokePaint)
+
+            // Crisp soft inner target dot
+            fillPaint.color = withAlpha(color, (alpha * 0.45f).toInt())
+            canvas.drawCircle(tipX, tipY, 7f * dp * (0.9f + 0.1f * sin(elapsedMs / 120f)), fillPaint)
+
+            // Glowing virtual pointer arrow with tip anchored at (tipX, tipY)
+            val size = 24f * dp
+            cursorPath.reset()
+            cursorPath.moveTo(tipX, tipY)
+            cursorPath.lineTo(tipX + size * 0.18f, tipY + size * 0.96f)
+            cursorPath.lineTo(tipX + size * 0.42f, tipY + size * 0.68f)
+            cursorPath.lineTo(tipX + size * 0.86f, tipY + size * 0.62f)
+            cursorPath.close()
+
+            glowPaint.color = withAlpha(color, (alpha * 0.55f).toInt())
+            glowPaint.strokeWidth = 6f * dp
+            canvas.drawPath(cursorPath, glowPaint)
+
+            fillPaint.color = withAlpha(color, alpha)
+            canvas.drawPath(cursorPath, fillPaint)
+
+            strokePaint.color = withAlpha(Color.WHITE, alpha)
+            strokePaint.strokeWidth = 1.6f * dp
+            canvas.drawPath(cursorPath, strokePaint)
+
+            if (item.label.isNotBlank()) {
+                drawLabelPill(canvas, item.label, tipX + 18f * dp, tipY + size + 16f * dp, color, alpha)
             }
         }
 
@@ -468,14 +556,15 @@ class AnnotationOverlayManager(private val context: Context) {
             val top = (anchorY - pillH / 2f).coerceIn(margin, max(margin, height - pillH - margin))
             tempRect.set(left, top, left + pillW, top + pillH)
 
-            pillBgPaint.color = Color.argb((alpha * 0.9f).toInt(), 10, 15, 28)
+            val bgAlpha = ((Color.alpha(styleBgColor) / 255f) * alpha).toInt().coerceIn(0, 255)
+            pillBgPaint.color = withAlpha(styleBgColor, bgAlpha)
             canvas.drawRoundRect(tempRect, pillH / 2f, pillH / 2f, pillBgPaint)
 
-            strokePaint.color = withAlpha(accentColor, (alpha * 0.85f).toInt())
+            strokePaint.color = withAlpha(accentColor, (alpha * 0.88f).toInt())
             strokePaint.strokeWidth = 1.5f * dp
             canvas.drawRoundRect(tempRect, pillH / 2f, pillH / 2f, strokePaint)
 
-            labelTextPaint.color = withAlpha(Color.WHITE, alpha)
+            labelTextPaint.color = withAlpha(styleTextColor, alpha)
             val baseline = top + padV - fm.ascent
             canvas.drawText(text, left + padH, baseline, labelTextPaint)
         }
@@ -491,6 +580,8 @@ class AnnotationOverlayManager(private val context: Context) {
     }
 
     companion object {
-        private val DEFAULT_ACCENT: Int = Color.parseColor("#22D3EE")
+        private val DEFAULT_TEXT_COLOR: Int = Color.parseColor(OverlayBridge.DEFAULT_TEXT_COLOR)
+        private val DEFAULT_BG_COLOR: Int = Color.parseColor(OverlayBridge.DEFAULT_BG_COLOR)
+        private val DEFAULT_ACCENT_COLOR: Int = Color.parseColor(OverlayBridge.DEFAULT_ACCENT_COLOR)
     }
 }

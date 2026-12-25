@@ -62,11 +62,13 @@ fun SetupScreen(
     container: AppContainer,
     onRequestMicPermission: () -> Unit,
     onRequestNotificationPermission: () -> Unit,
+    onRequestScreenCapture: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val status by container.permissionStatus.collectAsState()
     val isOverlayVisible by OverlayBridge.isOverlayVisible.collectAsState()
+    val isCapturing by container.screenCaptureProvider.isCapturing.collectAsState()
 
     val grantedCount = listOf(
         status.accessibilityEnabled,
@@ -186,7 +188,7 @@ fun SetupScreen(
                         ) {
                             Icon(Icons.Rounded.PictureInPictureAlt, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(if (isOverlayVisible) "Stop Orb" else "Start Floating Orb")
+                            Text(if (isOverlayVisible) "Stop Assistant" else "Open Assistant (Floating Character)")
                         }
                         OutlinedButton(
                             onClick = { container.showTestAnnotation() },
@@ -268,20 +270,45 @@ fun SetupScreen(
             )
         }
 
-        // Screen Capture Readiness
+        // Screen Capture Readiness + Live MediaProjection
         item {
             PermissionControlCard(
                 icon = Icons.Rounded.Screenshot,
                 title = "Screen Capture Vision",
-                description = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    "Uses Android 11+ Accessibility takeScreenshot() for vision models. Automatically enabled with Accessibility Service."
+                description = if (isCapturing) {
+                    "Live MediaProjection stream is ACTIVE (in-memory only, never saved to disk)."
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    "Accessibility API 30+ takeScreenshot() is ready when Accessibility is on. Start Live Vision for continuous MediaProjection frames."
                 } else {
-                    "Visual screenshots require Android 11+. Accessibility UI tree reading still works on this device."
+                    "Start Live Vision for continuous MediaProjection frames (in-memory only, never saved to disk)."
                 },
-                granted = status.screenCaptureReady,
-                actionLabel = if (status.screenCaptureReady) "Ready" else "Setup",
+                granted = status.screenCaptureReady || isCapturing,
+                actionLabel = if (status.accessibilityEnabled) "Ready" else "Setup",
                 onAction = { openSettingsSafe(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
-                actionEnabled = !status.screenCaptureReady
+                actionEnabled = !status.accessibilityEnabled,
+                extraContent = {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = {
+                                if (isCapturing) container.stopScreenCapture() else onRequestScreenCapture()
+                            },
+                            modifier = Modifier.weight(1f),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isCapturing) AnsuColors.SignalRose else AnsuColors.NeuralViolet,
+                                contentColor = Color.White
+                            )
+                        ) {
+                            Icon(Icons.Rounded.Screenshot, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(if (isCapturing) "Stop Live Vision" else "Start Live Vision")
+                        }
+                    }
+                }
             )
         }
 

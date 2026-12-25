@@ -38,7 +38,9 @@ import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Save
@@ -83,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ansu.ai.core.model.WorkspaceFileInfo
 import com.ansu.ai.di.AppContainer
 import com.ansu.ai.studio.CodeTemplates
 import com.ansu.ai.ui.components.EmptyStatePanel
@@ -114,6 +117,7 @@ fun StudioScreen(
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showDeleteProjectConfirm by remember { mutableStateOf(false) }
+    var showWorkspaceDialog by remember { mutableStateOf(false) }
     var termuxDialogCommand by remember { mutableStateOf<String?>(null) }
 
     var previewHtml by remember { mutableStateOf("") }
@@ -173,6 +177,12 @@ fun StudioScreen(
                         Text("Code Studio", style = MaterialTheme.typography.titleLarge)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = { showWorkspaceDialog = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = "Workspace files", tint = Color(0xFF2DD4BF), modifier = Modifier.size(19.dp))
+                        }
                         IconButton(
                             onClick = { showNewProjectDialog = true },
                             modifier = Modifier.size(36.dp)
@@ -781,6 +791,163 @@ fun StudioScreen(
             }
         )
     }
+
+    if (showWorkspaceDialog) {
+        WorkspaceFilesDialog(
+            container = container,
+            onDismiss = { showWorkspaceDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun WorkspaceFilesDialog(
+    container: AppContainer,
+    onDismiss: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var files by remember { mutableStateOf<List<WorkspaceFileInfo>>(emptyList()) }
+    var previewTitle by remember { mutableStateOf<String?>(null) }
+    var previewContent by remember { mutableStateOf<String?>(null) }
+
+    val refresh: () -> Unit = {
+        scope.launch {
+            files = runCatching { container.fileManagerEngine.listFiles("") }.getOrDefault(emptyList())
+        }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AnsuColors.ObsidianElevated,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, tint = Color(0xFF2DD4BF), modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(previewTitle ?: "Ansu Workspace Files")
+            }
+        },
+        text = {
+            if (previewContent != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = AnsuColors.ObsidianBg,
+                        border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = previewContent.orEmpty(),
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontFamily = FontFamily.Monospace,
+                                color = AnsuColors.TextPrimary
+                            ),
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                }
+            } else if (files.isEmpty()) {
+                Text("Workspace is empty. Ask Ansu to create notes or files here.", style = MaterialTheme.typography.bodyMedium)
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 340.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    files.forEach { file ->
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = AnsuColors.ObsidianSurface,
+                            border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable(enabled = !file.isDirectory) {
+                                    scope.launch {
+                                        val res = container.fileManagerEngine.readFile(file.path)
+                                        if (res.success) {
+                                            previewTitle = file.name
+                                            previewContent = res.output
+                                        } else {
+                                            container.notifyUser(res.error ?: "Could not read file")
+                                        }
+                                    }
+                                }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    if (file.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Description,
+                                    contentDescription = null,
+                                    tint = if (file.isDirectory) AnsuColors.ElectricCyan else Color(0xFF2DD4BF),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(file.name, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text(
+                                        if (file.isDirectory) "Folder" else "${file.sizeBytes} bytes",
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+                                if (!file.isDirectory) {
+                                    IconButton(
+                                        onClick = {
+                                            scope.launch {
+                                                val res = container.fileManagerEngine.saveToDownloads(file.path)
+                                                container.notifyUser(if (res.success) "Saved to Downloads/AnsuAI" else res.error ?: "Export failed")
+                                            }
+                                        },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Download, contentDescription = "Save to Downloads", tint = AnsuColors.ElectricCyan, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val res = container.fileManagerEngine.deleteFile(file.path)
+                                            if (res.success) {
+                                                container.notifyUser("Deleted ${file.name}")
+                                                refresh()
+                                            } else {
+                                                container.notifyUser(res.error ?: "Delete failed")
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Delete file", tint = AnsuColors.SignalRose.copy(alpha = 0.85f), modifier = Modifier.size(17.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (previewContent != null) {
+                TextButton(onClick = {
+                    previewTitle = null
+                    previewContent = null
+                }) { Text("Back", color = AnsuColors.ElectricCyan) }
+            } else {
+                TextButton(onClick = refresh) { Text("Refresh", color = AnsuColors.ElectricCyan) }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
 }
 
 @Composable

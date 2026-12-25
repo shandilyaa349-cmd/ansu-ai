@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -19,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -26,13 +28,16 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.ui.draw.clip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -436,6 +441,203 @@ fun SettingsScreen(
                                 Text(autonomyDescription(mode), style = MaterialTheme.typography.bodySmall)
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        // Action Speed & Continuous Screen Watch
+        item {
+            ObsidianCard(cornerRadius = 18.dp, contentPadding = 14.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Speed, contentDescription = null, tint = AnsuColors.ElectricCyan, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Action Speed & Screen Watch", style = MaterialTheme.typography.titleMedium)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                val speedLabel = when {
+                    draft.actionSpeed <= 0.75f -> "Slow / Watchable"
+                    draft.actionSpeed >= 1.5f -> "Fast"
+                    else -> "Normal"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Action Speed", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "${String.format("%.1f", draft.actionSpeed)}× · $speedLabel",
+                        style = MaterialTheme.typography.labelLarge.copy(color = AnsuColors.ElectricCyan)
+                    )
+                }
+                Slider(
+                    value = draft.actionSpeed,
+                    onValueChange = { draft = draft.copy(actionSpeed = (it * 10f).roundToInt() / 10f) },
+                    valueRange = 0.5f..2.0f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = AnsuColors.ElectricCyan,
+                        activeTrackColor = AnsuColors.ElectricCyan,
+                        inactiveTrackColor = AnsuColors.ObsidianHigher
+                    )
+                )
+                ToggleRow(
+                    title = "Continuous Screen Watch",
+                    subtitle = "Automatically inspect the screen after every AI tap, scroll, or app switch",
+                    checked = draft.continuousScreenWatch,
+                    onCheckedChange = { draft = draft.copy(continuousScreenWatch = it) }
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text("Watch Interval", style = MaterialTheme.typography.labelLarge)
+                    Text(
+                        "${draft.screenWatchIntervalMs} ms",
+                        style = MaterialTheme.typography.labelLarge.copy(color = AnsuColors.NeuralViolet)
+                    )
+                }
+                Slider(
+                    value = draft.screenWatchIntervalMs.toFloat(),
+                    onValueChange = { draft = draft.copy(screenWatchIntervalMs = ((it / 100f).roundToInt() * 100L).coerceIn(500L, 3000L)) },
+                    valueRange = 500f..3000f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = AnsuColors.NeuralViolet,
+                        activeTrackColor = AnsuColors.NeuralViolet,
+                        inactiveTrackColor = AnsuColors.ObsidianHigher
+                    )
+                )
+            }
+        }
+
+        // Annotation Appearance
+        item {
+            val accentPresets = listOf(
+                "Cyan" to "#00E5FF",
+                "Violet" to "#8B5CF6",
+                "Mint" to "#10B981",
+                "Amber" to "#F59E0B",
+                "Rose" to "#EF4444"
+            )
+            val textPresets = listOf(
+                "Ice" to "#E6FBFF",
+                "White" to "#FFFFFF",
+                "Mint" to "#D1FAE5",
+                "Amber" to "#FEF3C7",
+                "Slate" to "#0F172A"
+            )
+            val bgPresets = listOf(
+                "Obsidian" to "#E60F1420",
+                "Deep" to "#F007090F",
+                "Indigo" to "#E61E1B4B",
+                "Light" to "#ECF1F5F9"
+            )
+            ObsidianCard(cornerRadius = 18.dp, contentPadding = 14.dp) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(Icons.Rounded.Palette, contentDescription = null, tint = AnsuColors.NeuralViolet, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Annotation Appearance", style = MaterialTheme.typography.titleMedium)
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Accent Color", style = MaterialTheme.typography.labelMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    accentPresets.forEach { (label, hex) ->
+                        val selected = draft.annotationAccentColor.equals(hex, ignoreCase = true)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { draft = draft.copy(annotationAccentColor = hex) },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(android.graphics.Color.parseColor(hex)))
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AnsuColors.ElectricCyanDim,
+                                containerColor = AnsuColors.ObsidianBg
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = AnsuColors.SubtleBorder,
+                                selectedBorderColor = AnsuColors.CyanBorder
+                            )
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Label Text Color", style = MaterialTheme.typography.labelMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    textPresets.forEach { (label, hex) ->
+                        val selected = draft.annotationTextColor.equals(hex, ignoreCase = true)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { draft = draft.copy(annotationTextColor = hex) },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(android.graphics.Color.parseColor(hex)))
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AnsuColors.ElectricCyanDim,
+                                containerColor = AnsuColors.ObsidianBg
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = AnsuColors.SubtleBorder,
+                                selectedBorderColor = AnsuColors.CyanBorder
+                            )
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                Text("Pill Background", style = MaterialTheme.typography.labelMedium)
+                Spacer(modifier = Modifier.height(4.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    bgPresets.forEach { (label, hex) ->
+                        val selected = draft.annotationBgColor.equals(hex, ignoreCase = true)
+                        FilterChip(
+                            selected = selected,
+                            onClick = { draft = draft.copy(annotationBgColor = hex) },
+                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                            leadingIcon = {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(android.graphics.Color.parseColor(hex)))
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AnsuColors.ElectricCyanDim,
+                                containerColor = AnsuColors.ObsidianBg
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = AnsuColors.SubtleBorder,
+                                selectedBorderColor = AnsuColors.CyanBorder
+                            )
+                        )
                     }
                 }
             }

@@ -67,6 +67,20 @@ class FloatingOrbView(context: Context) : View(context) {
     private val eyeRect = RectF()
     private val sparkPath = Path()
 
+    private var cachedHaloShader: RadialGradient? = null
+    private var cachedHaloBucket: Int = -1
+    private var cachedHaloCx: Float = Float.NaN
+    private var cachedHaloCy: Float = Float.NaN
+    private var cachedHaloPrimary: Int = 0
+    private var cachedHaloSecondary: Int = 0
+    private var cachedHaloAlpha1: Int = -1
+    private val haloColors = IntArray(3)
+
+    private var cachedBodyShader: RadialGradient? = null
+    private var cachedBodyCx: Float = Float.NaN
+    private var cachedBodyCy: Float = Float.NaN
+    private var cachedBodyR: Float = Float.NaN
+
     private val frameTick = object : Runnable {
         override fun run() {
             if (!isAttachedToWindow || windowVisibility != VISIBLE) {
@@ -187,20 +201,38 @@ class FloatingOrbView(context: Context) : View(context) {
 
         val podR = maxR * 0.59f
 
-        // 1. Soft radial plasma halo behind the companion pod
+        // 1. Soft radial plasma halo behind the companion pod (cached shader — zero per-frame allocation)
         val haloR = maxR * (0.87f + 0.12f * pulseAmp)
-        haloPaint.shader = RadialGradient(
-            cx,
-            cy,
-            haloR.coerceAtLeast(1f),
-            intArrayOf(
-                withAlpha(primaryColor, (112 * dimFactor).toInt()),
-                withAlpha(secondaryColor, (52 * dimFactor).toInt()),
-                Color.TRANSPARENT
-            ),
-            floatArrayOf(0.42f, 0.78f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        val haloAlpha1 = (112 * dimFactor).toInt()
+        val haloAlpha2 = (52 * dimFactor).toInt()
+        val haloBucket = (haloR / 2f).toInt()
+        if (cachedHaloShader == null ||
+            cachedHaloBucket != haloBucket ||
+            cachedHaloCx != cx ||
+            cachedHaloCy != cy ||
+            cachedHaloPrimary != primaryColor ||
+            cachedHaloSecondary != secondaryColor ||
+            cachedHaloAlpha1 != haloAlpha1
+        ) {
+            cachedHaloBucket = haloBucket
+            cachedHaloCx = cx
+            cachedHaloCy = cy
+            cachedHaloPrimary = primaryColor
+            cachedHaloSecondary = secondaryColor
+            cachedHaloAlpha1 = haloAlpha1
+            haloColors[0] = withAlpha(primaryColor, haloAlpha1)
+            haloColors[1] = withAlpha(secondaryColor, haloAlpha2)
+            haloColors[2] = Color.TRANSPARENT
+            cachedHaloShader = RadialGradient(
+                cx,
+                cy,
+                haloR.coerceAtLeast(1f),
+                haloColors,
+                HALO_STOPS,
+                Shader.TileMode.CLAMP
+            )
+        }
+        haloPaint.shader = cachedHaloShader
         canvas.drawCircle(cx, cy, haloR, haloPaint)
 
         // 2. Rotating dual orbital halo rings
@@ -232,24 +264,26 @@ class FloatingOrbView(context: Context) : View(context) {
             drawSideEqualizerEars(canvas, cx, cy, podR, primaryColor, secondaryColor)
         }
 
-        // 5. Sleek obsidian holographic rounded pod body
+        // 5. Sleek obsidian holographic rounded pod body (cached shader)
         val podHalfW = podR * 1.04f
         val podHalfH = podR * 0.96f
         val podCorner = podR * 0.72f
         podRect.set(cx - podHalfW, cy - podHalfH, cx + podHalfW, cy + podHalfH)
 
-        bodyPaint.shader = RadialGradient(
-            cx - podR * 0.30f,
-            cy - podR * 0.36f,
-            podR * 1.55f,
-            intArrayOf(
-                Color.rgb(32, 46, 78),
-                Color.rgb(15, 23, 42),
-                Color.rgb(6, 10, 20)
-            ),
-            floatArrayOf(0f, 0.56f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        if (cachedBodyShader == null || cachedBodyCx != cx || cachedBodyCy != cy || cachedBodyR != podR) {
+            cachedBodyCx = cx
+            cachedBodyCy = cy
+            cachedBodyR = podR
+            cachedBodyShader = RadialGradient(
+                cx - podR * 0.30f,
+                cy - podR * 0.36f,
+                (podR * 1.55f).coerceAtLeast(1f),
+                BODY_COLORS,
+                BODY_STOPS,
+                Shader.TileMode.CLAMP
+            )
+        }
+        bodyPaint.shader = cachedBodyShader
         canvas.drawRoundRect(podRect, podCorner, podCorner, bodyPaint)
 
         // Glowing rim border
@@ -611,5 +645,12 @@ class FloatingOrbView(context: Context) : View(context) {
 
     companion object {
         private const val BLINK_DURATION_SEC = 0.16f
+        private val HALO_STOPS = floatArrayOf(0.42f, 0.78f, 1f)
+        private val BODY_COLORS = intArrayOf(
+            Color.rgb(32, 46, 78),
+            Color.rgb(15, 23, 42),
+            Color.rgb(6, 10, 20)
+        )
+        private val BODY_STOPS = floatArrayOf(0f, 0.56f, 1f)
     }
 }

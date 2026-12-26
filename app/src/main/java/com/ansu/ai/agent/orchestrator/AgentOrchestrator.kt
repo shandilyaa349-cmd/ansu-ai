@@ -13,7 +13,9 @@ import com.ansu.ai.core.model.AiSettings
 import com.ansu.ai.core.model.ApprovalRequest
 import com.ansu.ai.core.model.AssistantState
 import com.ansu.ai.core.model.AuditLogEntry
+import com.ansu.ai.core.metrics.RuntimeMetrics
 import com.ansu.ai.core.model.ChatMessage
+import com.ansu.ai.core.model.ExecutionSpeedMode
 import com.ansu.ai.core.model.LlmChatMessage
 import com.ansu.ai.core.model.LlmProviderClient
 import com.ansu.ai.core.model.MemoryItem
@@ -28,6 +30,7 @@ import com.ansu.ai.core.model.ScreenSnapshot
 import com.ansu.ai.core.model.SettingsRepository
 import com.ansu.ai.core.model.StepStatus
 import com.ansu.ai.core.model.ToolCallRequest
+import com.ansu.ai.core.model.ToolDefinition
 import com.ansu.ai.core.model.ToolExecutionResult
 import com.ansu.ai.core.model.VoiceController
 import kotlinx.coroutines.CancellationException
@@ -35,6 +38,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -246,68 +251,118 @@ class AgentOrchestrator(
         requestId: String
     ) {
         val settings = settingsRepository.current()
+        val effectiveMode = resolveEffectiveSpeedMode(userText, settings, attachScreen)
         _isRunning.value = true
-        setState(AssistantState.THINKING, "Thinking...")
+        setState(AssistantState.THINKING, when (effectiveMode) {
+            ExecutionSpeedMode.TURBO -> "⚡ Fast route..."
+            ExecutionSpeedMode.DEEP -> "Deep planning..."
+            else -> "Thinking..."
+        })
         val observeStep = emitStep(requestId, AgentRole.ORCHESTRATOR, "Observe", userText.take(100), StepStatus.RUNNING)
 
         try {
-            // 1. Persist user message.
-            memoryRepository.addMessage(
-                ChatMessage(
-                    id = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}",
-                    sessionId = sessionId,
-                    role = MessageRole.USER,
-                    content = userText
-                )
-            )
+            val useOffline = settings.provider == ProviderType.LOCAL_OFFLINE ||
+                (settings.provider.requiresApiKey && settings.apiKey.isBlank())
 
-            // 2. Optional zero-API-key auto-memory extraction.
-            // Note: autoMemoryExtractor (e.g. MemoryRepositoryImpl.extractAndSaveMemories) handles persistence directly.
-            val extractor = autoMemoryExtractor
-            if (settings.autoMemory && extractor != null) {
-                runCatching {
-                    extractor.invoke(userText)
+            // Deterministic fast-path: execute simple phone/app/navigation commands immediately
+            // without waiting on SQLite memory search or cloud LLM round-trips.
+            val wantsFastRoute = !attachScreen && effectiveMode != ExecutionSpeedMode.DEEP
+            if (wantsFastRoute) {
+                val routeStartMs = System.currentTimeMillis()
+                val fastRoute = localRouter.route(userText, requestId)
+                if (fastRoute.toolCalls.isNotEmpty()) {
+                    val activePackage = screenController?.currentSnapshot?.value?.packageName.orEmpty()
+                    updateStepStatus(
+                        observeStep.id,
+                        StepStatus.DONE,
+                        "Fast route (${effectiveMode.shortLabel}) · ${(System.currentTimeMillis() - routeStartMs).coerceAtLeast(0L)}ms"
+                    )
+                    // Persist user message & auto-memory asynchronously so action dispatch starts right away.
+                    persistUserContextAsync(userText, sessionId, settings)
+
+                    val fastReply = executeLocalRoute(fastRoute, settings, activePackage, effectiveMode, requestId)
+                    if (!isActive(requestId)) return
+
+                    val cleanReply = fastReply.trim().ifBlank { "Done." }
+                    persistAssistantMessageAsync(cleanReply, sessionId)
+                    emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
+                    _events.emit(AgentEvent.Completed(requestId, cleanReply))
+                    speakIfEnabled(cleanReply, settings, requestId)
+                    return
                 }
+            }
+
+            // Persist user message & optional auto-memory while recalling memories/history/screen concurrently.
+            val extractor = autoMemoryExtractor
+            val memoryLimit = when (effectiveMode) {
+                ExecutionSpeedMode.TURBO -> 3
+                ExecutionSpeedMode.BALANCED -> 5
+                ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> 6
+            }
+            val historyLimit = historyLimitFor(effectiveMode)
+
+            val (recalledMemories, recentMessages, snapshot) = coroutineScope {
+                val persistDeferred = async {
+                    runCatching {
+                        memoryRepository.addMessage(
+                            ChatMessage(
+                                id = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                                sessionId = sessionId,
+                                role = MessageRole.USER,
+                                content = userText
+                            )
+                        )
+                    }
+                    if (settings.autoMemory && extractor != null) {
+                        runCatching { extractor.invoke(userText) }
+                    }
+                }
+                val memDeferred = async {
+                    runCatching {
+                        memoryRepository.searchMemories(userText, limit = memoryLimit)
+                    }.getOrDefault(emptyList())
+                }
+                val histDeferred = async {
+                    runCatching {
+                        memoryRepository.getRecentMessages(sessionId, limit = historyLimit)
+                    }.getOrDefault(emptyList())
+                }
+                val snapDeferred = async {
+                    if (useOffline && !attachScreen) {
+                        screenController?.currentSnapshot?.value
+                    } else {
+                        captureContextSnapshot(attachScreen, settings)
+                    }
+                }
+                val mems = memDeferred.await()
+                val hist = histDeferred.await()
+                val snap = snapDeferred.await()
+                persistDeferred.await()
+                Triple(mems, hist, snap)
             }
 
             if (!isActive(requestId)) return
 
-            // 3. Recall relevant memories and screen snapshot context.
-            val recalledMemories = runCatching {
-                memoryRepository.searchMemories(userText, limit = 6)
-            }.getOrDefault(emptyList())
-
-            val recentMessages = runCatching {
-                memoryRepository.getRecentMessages(sessionId, limit = 16)
-            }.getOrDefault(emptyList())
-
-            val snapshot = captureContextSnapshot(attachScreen, settings)
             updateStepStatus(
                 observeStep.id,
                 StepStatus.DONE,
                 buildString {
-                    append("Recalled ${recalledMemories.size} memories")
+                    append("${effectiveMode.shortLabel} · Recalled ${recalledMemories.size} memories")
                     if (snapshot != null && snapshot.packageName.isNotBlank()) {
                         append(" · App: ${snapshot.packageName}")
                     }
                 }
             )
 
-            if (!isActive(requestId)) return
-
-            // 4. Execute either offline router or live LLM tool-calling loop.
-            val useOffline = settings.provider == ProviderType.LOCAL_OFFLINE ||
-                (settings.provider.requiresApiKey && settings.apiKey.isBlank())
-
+            // Execute either offline router or live LLM tool-calling loop.
             val finalResponse = if (useOffline) {
-                runOfflineFlow(userText, settings, snapshot, requestId)
+                runOfflineFlow(userText, settings, snapshot, effectiveMode, requestId)
             } else {
-                runLlmLoop(userText, recentMessages, recalledMemories, snapshot, settings, attachScreen, requestId)
+                runLlmLoop(userText, recentMessages, recalledMemories, snapshot, settings, attachScreen, effectiveMode, requestId)
             }
 
             if (!isActive(requestId)) return
 
-            // 5. Persist assistant message & notify UI.
             val cleanReply = finalResponse.trim().ifBlank { "Done." }
             memoryRepository.addMessage(
                 ChatMessage(
@@ -320,19 +375,7 @@ class AgentOrchestrator(
 
             emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
             _events.emit(AgentEvent.Completed(requestId, cleanReply))
-
-            // 6. Optional spoken reply.
-            if (settings.voiceEnabled && voiceController != null) {
-                setState(AssistantState.SPEAKING, cleanReply.take(80))
-                val speakText = cleanForSpeech(cleanReply)
-                voiceController.speak(speakText, settings.speechRate) {
-                    if (activeRequestId.get() == requestId) {
-                        setState(AssistantState.IDLE)
-                    }
-                }
-            } else {
-                setState(AssistantState.IDLE)
-            }
+            speakIfEnabled(cleanReply, settings, requestId)
         } catch (_: CancellationException) {
             if (activeRequestId.get() == requestId) {
                 setState(AssistantState.IDLE)
@@ -350,27 +393,62 @@ class AgentOrchestrator(
         }
     }
 
-    private suspend fun runOfflineFlow(
-        userText: String,
+    private fun persistUserContextAsync(userText: String, sessionId: String, settings: AiSettings) {
+        val extractor = autoMemoryExtractor
+        scope.launch {
+            runCatching {
+                memoryRepository.addMessage(
+                    ChatMessage(
+                        id = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        sessionId = sessionId,
+                        role = MessageRole.USER,
+                        content = userText
+                    )
+                )
+            }
+            if (settings.autoMemory && extractor != null) {
+                runCatching { extractor.invoke(userText) }
+            }
+        }
+    }
+
+    private fun persistAssistantMessageAsync(reply: String, sessionId: String) {
+        scope.launch {
+            runCatching {
+                memoryRepository.addMessage(
+                    ChatMessage(
+                        id = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}",
+                        sessionId = sessionId,
+                        role = MessageRole.ASSISTANT,
+                        content = reply
+                    )
+                )
+            }
+        }
+    }
+
+    private fun speakIfEnabled(cleanReply: String, settings: AiSettings, requestId: String) {
+        if (settings.voiceEnabled && voiceController != null) {
+            setState(AssistantState.SPEAKING, cleanReply.take(80))
+            val speakText = cleanForSpeech(cleanReply)
+            voiceController.speak(speakText, settings.speechRate) {
+                if (activeRequestId.get() == requestId) {
+                    setState(AssistantState.IDLE)
+                }
+            }
+        } else {
+            setState(AssistantState.IDLE)
+        }
+    }
+
+    private suspend fun executeLocalRoute(
+        route: com.ansu.ai.agent.local.LocalRouteResult,
         settings: AiSettings,
-        snapshot: ScreenSnapshot?,
+        activePackage: String,
+        effectiveMode: ExecutionSpeedMode,
         requestId: String
     ): String {
-        val route = localRouter.route(userText, requestId)
         route.suggestedTab?.let { _events.emit(AgentEvent.NavigateTab(it)) }
-
-        if (route.toolCalls.isEmpty()) {
-            val base = route.directAnswer ?: route.spokenReply
-            val keyHint = if (!route.matched && settings.provider.requiresApiKey && settings.apiKey.isBlank()) {
-                "\n\nTip: Add a free API key for ${settings.provider.displayName} in Settings to unlock full AI reasoning."
-            } else {
-                ""
-            }
-            val text = base + keyHint
-            _events.emit(AgentEvent.AssistantToken(requestId, text))
-            return text
-        }
-
         emitStep(
             requestId,
             AgentRole.ORCHESTRATOR,
@@ -379,7 +457,6 @@ class AgentOrchestrator(
             StepStatus.DONE
         )
 
-        val activePackage = snapshot?.packageName.orEmpty()
         val outcomes = mutableListOf<String>()
         var anyFailedOrBlocked = false
 
@@ -394,7 +471,7 @@ class AgentOrchestrator(
                 outcomes.add(result.error ?: "Action '${call.toolName}' did not run.")
             }
             if (call.toolName in SCREEN_MUTATING_TOOLS && route.toolCalls.size > 1) {
-                delay((450L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong().coerceIn(150L, 1200L))
+                delay(settleDelayMs(effectiveMode, settings.actionSpeed))
             }
         }
 
@@ -407,6 +484,29 @@ class AgentOrchestrator(
         return combined
     }
 
+    private suspend fun runOfflineFlow(
+        userText: String,
+        settings: AiSettings,
+        snapshot: ScreenSnapshot?,
+        effectiveMode: ExecutionSpeedMode,
+        requestId: String
+    ): String {
+        val route = localRouter.route(userText, requestId)
+        if (route.toolCalls.isEmpty()) {
+            route.suggestedTab?.let { _events.emit(AgentEvent.NavigateTab(it)) }
+            val base = route.directAnswer ?: route.spokenReply
+            val keyHint = if (!route.matched && settings.provider.requiresApiKey && settings.apiKey.isBlank()) {
+                "\n\nTip: Add a free API key for ${settings.provider.displayName} in Settings to unlock full AI reasoning."
+            } else {
+                ""
+            }
+            val text = base + keyHint
+            _events.emit(AgentEvent.AssistantToken(requestId, text))
+            return text
+        }
+        return executeLocalRoute(route, settings, snapshot?.packageName.orEmpty(), effectiveMode, requestId)
+    }
+
     private suspend fun runLlmLoop(
         userText: String,
         recentMessages: List<ChatMessage>,
@@ -414,16 +514,18 @@ class AgentOrchestrator(
         snapshot: ScreenSnapshot?,
         settings: AiSettings,
         attachScreen: Boolean,
+        effectiveMode: ExecutionSpeedMode,
         requestId: String
     ): String {
-        val systemPrompt = buildSystemPrompt(settings, memories, snapshot)
+        val systemPrompt = buildSystemPrompt(settings, memories, snapshot, effectiveMode)
         val conversation = mutableListOf<LlmChatMessage>()
         conversation.add(LlmChatMessage(role = "system", content = systemPrompt))
 
-        // Add prior messages (excluding the duplicate user message just persisted at the tail).
-        val history = recentMessages.dropLastWhile {
-            it.role == MessageRole.USER && it.content == userText
-        }
+        // Add pruned prior messages (excluding duplicate user message just persisted at the tail).
+        val maxHistory = historyLimitFor(effectiveMode)
+        val history = recentMessages
+            .dropLastWhile { it.role == MessageRole.USER && it.content == userText }
+            .takeLast(maxHistory)
         for (msg in history) {
             val role = when (msg.role) {
                 MessageRole.USER -> "user"
@@ -445,10 +547,19 @@ class AgentOrchestrator(
             )
         )
 
-        val definitions = toolRegistry.allDefinitions()
-        val maxSteps = settings.maxSteps.coerceIn(1, 25)
+        val definitions = selectRelevantTools(userText, effectiveMode, toolRegistry.allDefinitions())
+        val maxImagesKept = when (effectiveMode) {
+            ExecutionSpeedMode.TURBO -> 1
+            ExecutionSpeedMode.BALANCED -> 1
+            ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> 2
+        }
+        val maxSteps = when (effectiveMode) {
+            ExecutionSpeedMode.TURBO -> settings.maxSteps.coerceIn(1, 8)
+            ExecutionSpeedMode.BALANCED -> settings.maxSteps.coerceIn(1, 14)
+            ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> settings.maxSteps.coerceIn(1, 25)
+        }
         val useVision = settings.provider != ProviderType.LOCAL_OFFLINE &&
-            (attachScreen || settings.continuousScreenWatch)
+            (attachScreen || (settings.continuousScreenWatch && effectiveMode != ExecutionSpeedMode.TURBO))
         var lastText = ""
         var activePackage = snapshot?.packageName.orEmpty()
         var lastScreenHash = computeScreenHash(snapshot)
@@ -461,8 +572,12 @@ class AgentOrchestrator(
 
             // Drain any live mid-task user corrections before calling the model.
             drainCorrectionsInto(conversation)
+            pruneOldScreenshots(conversation, maxImagesKept)
 
-            setState(AssistantState.THINKING, if (stepIndex == 1) "Thinking..." else "Step $stepIndex/$maxSteps...")
+            setState(
+                AssistantState.THINKING,
+                if (stepIndex == 1) "${effectiveMode.shortLabel} · Thinking..." else "${effectiveMode.shortLabel} · Step $stepIndex/$maxSteps..."
+            )
 
             var emittedViaCallback = false
             val response = callLlmWithRetry(conversation, definitions, settings, requestId) {
@@ -478,7 +593,6 @@ class AgentOrchestrator(
             }
 
             if (response.toolCalls.isEmpty()) {
-                // If a correction arrived while the model was replying, continue loop to honor it!
                 if (correctionQueue.isNotEmpty() && stepIndex < maxSteps) {
                     drainCorrectionsInto(conversation)
                     continue
@@ -486,7 +600,6 @@ class AgentOrchestrator(
                 return response.text.ifBlank { lastText }
             }
 
-            // Record assistant tool-call message in conversation history.
             val normalizedCalls = response.toolCalls.map { it.copy(requestId = requestId) }
             emitStep(
                 requestId,
@@ -503,7 +616,6 @@ class AgentOrchestrator(
                 )
             )
 
-            // Execute each requested tool through SafetyGuardian → ToolRegistry → AuditLog.
             for (call in normalizedCalls) {
                 awaitIfPaused(requestId)
                 if (!isActive(requestId)) return ""
@@ -530,8 +642,7 @@ class AgentOrchestrator(
                 val isMutatingScreen = call.toolName in SCREEN_MUTATING_TOOLS
                 var newScreenHash = previousScreenHash
                 if (isMutatingScreen) {
-                    val settleMs = (450L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong().coerceIn(150L, 1200L)
-                    delay(settleMs)
+                    delay(settleDelayMs(effectiveMode, settings.actionSpeed))
                     awaitIfPaused(requestId)
                     if (!isActive(requestId)) return ""
 
@@ -546,7 +657,7 @@ class AgentOrchestrator(
                                     append(" app=${updatedSnap.packageName}")
                                 }
                                 if (updatedSnap.summary.isNotBlank()) {
-                                    append("\n${updatedSnap.summary.take(1200)}")
+                                    append("\n${updatedSnap.summary.take(1000)}")
                                 }
                             }
                             conversation.add(
@@ -561,7 +672,6 @@ class AgentOrchestrator(
                 }
                 lastScreenHash = newScreenHash
 
-                // Stuck-loop detection & smart recovery guidance.
                 val signature = "${call.toolName}|${call.argsJson.trim()}"
                 val screenUnchanged = isMutatingScreen &&
                     settings.continuousScreenWatch &&
@@ -612,7 +722,7 @@ class AgentOrchestrator(
 
     private suspend fun callLlmWithRetry(
         conversation: List<LlmChatMessage>,
-        definitions: List<com.ansu.ai.core.model.ToolDefinition>,
+        definitions: List<ToolDefinition>,
         settings: AiSettings,
         requestId: String,
         onTokenDelivered: () -> Unit
@@ -625,8 +735,9 @@ class AgentOrchestrator(
         }
     } catch (e: LlmProviderException) {
         if (!e.retryable) throw e
-        emitStep(requestId, AgentRole.ORCHESTRATOR, "Retrying provider", e.message ?: "Temporary error", StepStatus.RUNNING)
-        delay(1500L)
+        val waitMs = if (e.retryAfterMs > 0L) e.retryAfterMs.coerceIn(500L, 10_000L) else 1200L
+        emitStep(requestId, AgentRole.ORCHESTRATOR, "Retrying provider", "${e.message ?: "Temporary error"} (${waitMs}ms)", StepStatus.RUNNING)
+        delay(waitMs)
         llmClient.complete(conversation, definitions, settings) { token ->
             if (isActive(requestId)) {
                 onTokenDelivered()
@@ -727,7 +838,9 @@ class AgentOrchestrator(
             StepStatus.RUNNING
         )
 
+        val execStartMs = System.currentTimeMillis()
         val result = toolRegistry.execute(call)
+        RuntimeMetrics.recordAction((System.currentTimeMillis() - execStartMs).coerceAtLeast(0L))
         updateStepStatus(
             actionStep.id,
             if (result.success) StepStatus.DONE else StepStatus.FAILED,
@@ -824,41 +937,52 @@ class AgentOrchestrator(
     private fun buildSystemPrompt(
         settings: AiSettings,
         memories: List<MemoryItem>,
-        snapshot: ScreenSnapshot?
+        snapshot: ScreenSnapshot?,
+        effectiveMode: ExecutionSpeedMode = settings.speedMode
     ): String = buildString {
         appendLine(settings.systemPersona.ifBlank { AiSettings.DEFAULT_SYSTEM_PERSONA })
         appendLine()
         val langGuidance = when (settings.language) {
             com.ansu.ai.core.model.AssistantLanguage.AUTO_HINGLISH ->
-                "Language: Automatically match the user's language (English, Hindi/Devanagari, or Hinglish seamlessly)."
+                "Language: Match the user's language (English, Hindi, or Hinglish)."
             com.ansu.ai.core.model.AssistantLanguage.HINDI_IN ->
-                "Language: Respond in natural, clear Hindi (Devanagari) unless the user asks for English."
+                "Language: Respond in clear Hindi (Devanagari) unless asked for English."
             com.ansu.ai.core.model.AssistantLanguage.ENGLISH_IN ->
-                "Language: Respond in clear, natural English (India)."
+                "Language: Respond in clear English (India)."
             com.ansu.ai.core.model.AssistantLanguage.ENGLISH_US ->
-                "Language: Respond in clear, natural English (US)."
+                "Language: Respond in clear English (US)."
         }
         appendLine(langGuidance)
-        appendLine("Workflow: Follow Observe → Plan → Execute → Verify on every multi-step task. Verify screen changes after mutating actions before claiming completion.")
-        appendLine("You coordinate specialist roles: SCREEN (read/tap/scroll/type), PHONE (apps/alarms/flashlight/battery/comms), BROWSER (navigate/search/extract/web_research), CODER (build live web apps in Code Studio), DOCS (create Word .docx, Excel .xlsx, PowerPoint .pptx, PDF, Markdown & HTML documents), FILES (sandboxed workspace files), MEMORY (remember/recall facts), and ORCHESTRATOR (floating annotations, cursor, minimize, speed, style & multi-step planning).")
-        appendLine("Safety mode: ${settings.autonomyMode.name}. Action speed: ${"%.1f".format(settings.actionSpeed)}x. Continuous screen watch: ${settings.continuousScreenWatch}. Never ask for or enter passwords, OTPs, CVVs, or payment card numbers. If you receive a USER LIVE CORRECTION message, adapt immediately. Keep final answers concise and friendly for mobile voice playback.")
+        if (effectiveMode == ExecutionSpeedMode.TURBO) {
+            appendLine("Mode: TURBO — act immediately with minimal words; verify risky actions only.")
+        } else {
+            appendLine("Workflow: Observe → Plan → Execute → Verify. Verify screen changes after mutating actions before claiming completion.")
+            appendLine("Roles: SCREEN, PHONE, BROWSER, CODER, DOCS (.docx/.xlsx/.pptx/.pdf/.md/.html), FILES, MEMORY, ORCHESTRATOR.")
+        }
+        val formattedSpeed = String.format(java.util.Locale.US, "%.1f", settings.actionSpeed)
+        appendLine("Safety: ${settings.autonomyMode.name}. Speed: ${formattedSpeed}x (${effectiveMode.shortLabel}). Never enter passwords/OTPs/CVVs/payment details. Adapt immediately to USER LIVE CORRECTION.")
 
         if (memories.isNotEmpty()) {
             appendLine()
-            appendLine("Relevant user memories:")
+            appendLine("Relevant memories:")
             memories.forEach { mem ->
                 appendLine("- [${mem.category}] ${mem.content}")
             }
         }
 
+        val summaryCap = when (effectiveMode) {
+            ExecutionSpeedMode.TURBO -> 600
+            ExecutionSpeedMode.BALANCED -> 1000
+            ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> 1500
+        }
         if (snapshot != null && (snapshot.packageName.isNotBlank() || snapshot.summary.isNotBlank())) {
             appendLine()
-            appendLine("Current screen context:")
+            appendLine("Screen context:")
             if (snapshot.packageName.isNotBlank()) {
-                appendLine("Active app: ${snapshot.packageName}")
+                appendLine("App: ${snapshot.packageName}")
             }
             if (snapshot.summary.isNotBlank()) {
-                appendLine(snapshot.summary.take(1500))
+                appendLine(snapshot.summary.take(summaryCap))
             }
         }
     }
@@ -950,6 +1074,32 @@ class AgentOrchestrator(
             "browser_scroll"
         )
 
+        private val CORE_FAST_TOOLS = setOf(
+            "read_screen",
+            "click_text",
+            "click_node",
+            "tap",
+            "type_text",
+            "scroll_screen",
+            "swipe",
+            "press_back",
+            "press_home",
+            "open_recents",
+            "open_app",
+            "get_battery",
+            "get_time",
+            "set_alarm",
+            "set_timer",
+            "toggle_flashlight",
+            "search_web",
+            "open_url"
+        )
+
+        private val BALANCED_ANNOTATION_TOOLS = setOf(
+            "annotate_screen",
+            "clear_annotations"
+        )
+
         private val DIRECT_PAUSE_REGEX = Regex(
             """^(?:ruko|pause(?:\s+karo|\s+task)?|hold\s+on|रुको)$"""
         )
@@ -959,6 +1109,27 @@ class AgentOrchestrator(
         private val DIRECT_STOP_REGEX = Regex(
             """^(?:stop(?:\s+working|\s+karo|\s+task|\s+now)?|band\s+karo|cancel(?:\s+task)?|बंद\s+करो)$"""
         )
+
+        private val MULTI_STEP_CONNECTOR_REGEX = Regex(
+            """\b(?:and then|then|after that|and also|phir|uske baad)\b""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val COMPLEX_PROMPT_HINTS = listOf(
+            "code", "html", "css", "javascript", "website", "web app", "build app",
+            "create app", "spreadsheet", "excel", "xlsx", "presentation", "powerpoint",
+            "pptx", "document", "docx", "word doc", "pdf", "report", "research",
+            "compare", "analyze", "analyse", "summarize", "summarise", "workflow",
+            "multi-step", "step by step", "debug", "refactor", "script", "project"
+        )
+
+        private val BROWSER_HINTS = listOf("browse", "browser", "website", "url", "http", "search", "google", "research", "web", "page", "buy", "price", "news", "youtube", "खोज")
+        private val CODER_HINTS = listOf("code", "html", "css", "js", "javascript", "app", "project", "preview", "build", "debug", "script", "studio")
+        private val DOCS_HINTS = listOf("doc", "docx", "word", "excel", "xlsx", "sheet", "spreadsheet", "ppt", "pptx", "slide", "presentation", "pdf", "csv", "markdown", "report")
+        private val FILE_HINTS = listOf("file", "folder", "download", "storage", "directory", "save", "read", "delete", "rename", "copy", "move", "zip", "फाइल", "फोल्डर")
+        private val MEMORY_HINTS = listOf("remember", "recall", "memory", "forget", "note", "yaad", "याद", "my name", "i prefer", "i like")
+        private val COMMS_PHONE_HINTS = listOf("call", "sms", "text", "message", "whatsapp", "email", "mail", "gmail", "contact", "calendar", "alarm", "timer", "volume", "brightness", "wifi", "bluetooth", "flashlight", "torch", "battery", "settings", "phone", "कॉल", "मैसेज", "ईमेल")
+        private val OVERLAY_HINTS = listOf("highlight", "circle", "arrow", "point", "annotate", "draw", "cursor", "minimize", "overlay", "character", "orb", "speed")
 
         private val SCREEN_VISION_HINTS = listOf(
             "on my screen",
@@ -974,5 +1145,81 @@ class AgentOrchestrator(
             "स्क्रीन पर",
             "स्क्रीन देखो"
         )
+
+        internal fun resolveEffectiveSpeedMode(
+            userText: String,
+            settings: AiSettings,
+            attachScreen: Boolean = false
+        ): ExecutionSpeedMode {
+            if (settings.speedMode != ExecutionSpeedMode.AUTO) return settings.speedMode
+            val trimmed = userText.trim()
+            val lower = trimmed.lowercase()
+            if (trimmed.length > 120 || COMPLEX_PROMPT_HINTS.any { lower.contains(it) }) {
+                return ExecutionSpeedMode.DEEP
+            }
+            if (trimmed.length <= 45 &&
+                !attachScreen &&
+                !MULTI_STEP_CONNECTOR_REGEX.containsMatchIn(trimmed) &&
+                SCREEN_VISION_HINTS.none { lower.contains(it) }
+            ) {
+                return ExecutionSpeedMode.TURBO
+            }
+            return ExecutionSpeedMode.BALANCED
+        }
+
+        internal fun historyLimitFor(mode: ExecutionSpeedMode): Int = when (mode) {
+            ExecutionSpeedMode.TURBO -> 4
+            ExecutionSpeedMode.BALANCED -> 8
+            ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> 16
+        }
+
+        internal fun settleDelayMs(mode: ExecutionSpeedMode, actionSpeed: Float): Long {
+            val speed = actionSpeed.coerceIn(0.5f, 2.0f)
+            return when (mode) {
+                ExecutionSpeedMode.TURBO -> (120L / speed).toLong().coerceIn(80L, 600L)
+                ExecutionSpeedMode.BALANCED -> (260L / speed).toLong().coerceIn(120L, 900L)
+                ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> (450L / speed).toLong().coerceIn(150L, 1200L)
+            }
+        }
+
+        internal fun selectRelevantTools(
+            userText: String,
+            effectiveMode: ExecutionSpeedMode,
+            allDefs: List<ToolDefinition>
+        ): List<ToolDefinition> {
+            if (effectiveMode == ExecutionSpeedMode.DEEP) return allDefs
+            val lower = userText.lowercase()
+            val roles = mutableSetOf<AgentRole>()
+            if (BROWSER_HINTS.any { lower.contains(it) }) roles.add(AgentRole.BROWSER)
+            if (CODER_HINTS.any { lower.contains(it) }) roles.add(AgentRole.CODER)
+            if (DOCS_HINTS.any { lower.contains(it) }) roles.add(AgentRole.DOCS)
+            if (FILE_HINTS.any { lower.contains(it) }) roles.add(AgentRole.FILES)
+            if (MEMORY_HINTS.any { lower.contains(it) }) roles.add(AgentRole.MEMORY)
+            if (COMMS_PHONE_HINTS.any { lower.contains(it) }) roles.add(AgentRole.PHONE)
+            if (OVERLAY_HINTS.any { lower.contains(it) }) roles.add(AgentRole.ORCHESTRATOR)
+
+            val selected = allDefs.filter { def ->
+                def.name in CORE_FAST_TOOLS ||
+                    (effectiveMode == ExecutionSpeedMode.BALANCED && def.name in BALANCED_ANNOTATION_TOOLS) ||
+                    def.agentRole in roles
+            }
+            return selected.ifEmpty { allDefs }
+        }
+
+        internal fun pruneOldScreenshots(
+            conversation: MutableList<LlmChatMessage>,
+            maxImagesKept: Int
+        ) {
+            var seenImages = 0
+            for (i in conversation.indices.reversed()) {
+                val msg = conversation[i]
+                if (!msg.imageBase64.isNullOrBlank()) {
+                    seenImages++
+                    if (seenImages > maxImagesKept) {
+                        conversation[i] = msg.copy(imageBase64 = null)
+                    }
+                }
+            }
+        }
     }
 }

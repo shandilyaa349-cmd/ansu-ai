@@ -60,7 +60,8 @@ class AgentOrchestratorTest {
             apiKey = "test-key",
             autonomyMode = AutonomyMode.AUTONOMOUS_SAFE,
             continuousScreenWatch = false,
-            voiceEnabled = false
+            voiceEnabled = false,
+            speedMode = com.ansu.ai.core.model.ExecutionSpeedMode.DEEP
         )
         val memory = mockk<MemoryRepository>(relaxed = true)
         coEvery { memory.searchMemories(any(), any()) } returns emptyList()
@@ -203,7 +204,8 @@ class AgentOrchestratorTest {
             autonomyMode = AutonomyMode.AUTONOMOUS_SAFE,
             continuousScreenWatch = false,
             voiceEnabled = false,
-            maxSteps = 10
+            maxSteps = 10,
+            speedMode = com.ansu.ai.core.model.ExecutionSpeedMode.DEEP
         )
         val memory = mockk<MemoryRepository>(relaxed = true)
         coEvery { memory.searchMemories(any(), any()) } returns emptyList()

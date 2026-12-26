@@ -161,6 +161,7 @@ fun AssistantScreen(
     val isCapturing by container.screenCaptureProvider.isCapturing.collectAsState()
     val attachScreen by container.attachScreenNext.collectAsState()
     val permissionStatus by container.permissionStatus.collectAsState()
+    val metrics by com.ansu.ai.core.metrics.RuntimeMetrics.snapshot.collectAsState()
 
     val effectiveState = when {
         pendingApproval != null -> AssistantState.AWAITING_APPROVAL
@@ -172,6 +173,7 @@ fun AssistantScreen(
 
     var composerText by remember { mutableStateOf("") }
     var stepsExpanded by remember { mutableStateOf(true) }
+    var showPerfStrip by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
@@ -185,6 +187,12 @@ fun AssistantScreen(
         if (text.isNotEmpty()) {
             composerText = ""
             container.submitPrompt(text, attachScreen = attachScreen, fromVoice = false)
+        } else if (!isRunning && !isSpeaking) {
+            if (!permissionStatus.microphoneGranted && !isListening) {
+                onRequestMicPermission()
+            } else {
+                container.toggleVoiceInteraction()
+            }
         }
     }
 
@@ -418,6 +426,56 @@ fun AssistantScreen(
                                 }
                             }
                         }
+
+                        Spacer(modifier = Modifier.height(6.dp))
+                        // Execution Speed Mode selector chips + live performance telemetry toggle
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            com.ansu.ai.core.model.ExecutionSpeedMode.entries.forEach { mode ->
+                                val selected = settings.speedMode == mode
+                                Surface(
+                                    onClick = { container.settingsStore.update { it.copy(speedMode = mode) } },
+                                    shape = RoundedCornerShape(50),
+                                    color = if (selected) AnsuColors.ElectricCyanDim else AnsuColors.ObsidianElevated,
+                                    border = BorderStroke(
+                                        1.dp,
+                                        if (selected) AnsuColors.ElectricCyan else AnsuColors.SubtleBorder
+                                    )
+                                ) {
+                                    Text(
+                                        text = if (mode == com.ansu.ai.core.model.ExecutionSpeedMode.TURBO) "⚡ ${mode.shortLabel}" else mode.shortLabel,
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            color = if (selected) AnsuColors.ElectricCyan else AnsuColors.TextMuted,
+                                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                                        ),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = { showPerfStrip = !showPerfStrip },
+                                shape = RoundedCornerShape(50),
+                                color = if (showPerfStrip) AnsuColors.SignalMintDim else AnsuColors.ObsidianElevated,
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (showPerfStrip) AnsuColors.SignalMint.copy(alpha = 0.6f) else AnsuColors.SubtleBorder
+                                )
+                            ) {
+                                Text(
+                                    text = metrics.lastLlmTtftMs?.let { "TTFT ${it}ms" }
+                                        ?: metrics.lastActionMs?.let { "ACT ${it}ms" }
+                                        ?: "PERF",
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        color = if (showPerfStrip) AnsuColors.SignalMint else AnsuColors.TextMuted,
+                                        fontFamily = FontFamily.Monospace
+                                    ),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
 
                     if (messages.isNotEmpty()) {
@@ -434,6 +492,55 @@ fun AssistantScreen(
                                 Icons.Rounded.DeleteSweep,
                                 contentDescription = "Clear chat",
                                 tint = AnsuColors.TextMuted
+                            )
+                        }
+                    }
+                }
+
+                // Collapsible live performance metrics strip (real measured values only)
+                AnimatedVisibility(
+                    visible = showPerfStrip,
+                    enter = fadeIn() + expandVertically(),
+                    exit = fadeOut() + shrinkVertically()
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = AnsuColors.ObsidianSurface,
+                        border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "TTFT: ${metrics.lastLlmTtftMs?.let { "${it}ms" } ?: "—"}",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.ElectricCyan, fontFamily = FontFamily.Monospace)
+                            )
+                            Text(
+                                text = "LLM: ${metrics.lastLlmTotalMs?.let { "${it}ms" } ?: "—"}",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.TextSecondary, fontFamily = FontFamily.Monospace)
+                            )
+                            Text(
+                                text = "Action: ${metrics.lastActionMs?.let { "${it}ms" } ?: "—"}",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.SignalMint, fontFamily = FontFamily.Monospace)
+                            )
+                            Text(
+                                text = "Frames: ${metrics.framesCaptured} cap / ${metrics.framesSkippedStatic} skip",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.TextSecondary, fontFamily = FontFamily.Monospace)
+                            )
+                            Text(
+                                text = "Err/429: ${metrics.totalApiErrors}/${metrics.totalRateLimits}",
+                                style = MaterialTheme.typography.labelSmall.copy(
+                                    color = if (metrics.totalApiErrors > 0L) AnsuColors.SignalAmber else AnsuColors.TextMuted,
+                                    fontFamily = FontFamily.Monospace
+                                )
                             )
                         }
                     }
@@ -739,32 +846,33 @@ fun AssistantScreen(
                         shape = CircleShape,
                         color = AnsuColors.SignalRoseDim,
                         border = BorderStroke(1.dp, AnsuColors.SignalRose.copy(alpha = 0.55f)),
-                        modifier = Modifier.size(44.dp)
+                        modifier = Modifier.size(42.dp)
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
                                 Icons.Rounded.Stop,
                                 contentDescription = "Stop task",
                                 tint = AnsuColors.SignalRose,
-                                modifier = Modifier.size(22.dp)
+                                modifier = Modifier.size(21.dp)
                             )
                         }
                     }
-                } else if (composerText.isNotBlank()) {
-                    Surface(
-                        onClick = sendComposer,
-                        shape = CircleShape,
-                        color = AnsuColors.ElectricCyan,
-                        modifier = Modifier.size(44.dp)
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.AutoMirrored.Rounded.Send,
-                                contentDescription = "Send message",
-                                tint = Color(0xFF04141A),
-                                modifier = Modifier.size(20.dp)
-                            )
-                        }
+                }
+
+                // Always-visible one-click task execution arrow (➤)
+                Surface(
+                    onClick = sendComposer,
+                    shape = CircleShape,
+                    color = AnsuColors.ElectricCyan,
+                    modifier = Modifier.size(44.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.AutoMirrored.Rounded.Send,
+                            contentDescription = if (composerText.isNotBlank()) "Execute instruction" else "Speak and execute",
+                            tint = Color(0xFF04141A),
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
 

@@ -658,6 +658,10 @@ class SettingsStore internal constructor(
             ?.let { runCatching { ListeningMode.valueOf(it) }.getOrNull() }
             ?: ListeningMode.PUSH_TO_TALK
 
+        val speedMode = prefs.getString(KEY_SPEED_MODE, null)
+            ?.let { runCatching { com.ansu.ai.core.model.ExecutionSpeedMode.valueOf(it) }.getOrNull() }
+            ?: com.ansu.ai.core.model.ExecutionSpeedMode.AUTO
+
         val fallbackOrderRaw = prefs.getString(KEY_FALLBACK_ORDER, null).orEmpty()
         val fallbackOrder = fallbackOrderRaw
             .split(",")
@@ -706,6 +710,7 @@ class SettingsStore internal constructor(
             fallbackOrder = fallbackOrder,
             allowRemoteScreenUpload = prefs.getBoolean(KEY_ALLOW_REMOTE_SCREEN_UPLOAD, false),
             listeningMode = listeningMode,
+            speedMode = speedMode,
             lastTaskCheckpoint = prefs.getString(KEY_LAST_TASK_CHECKPOINT, null)?.trim().orEmpty(),
             activeNetworkMode = prefs.getString(KEY_ACTIVE_NETWORK_MODE, null)?.trim()?.ifBlank { "AUTO" } ?: "AUTO"
         )
@@ -741,6 +746,7 @@ class SettingsStore internal constructor(
         private const val KEY_FALLBACK_ORDER = "fallback_order"
         private const val KEY_ALLOW_REMOTE_SCREEN_UPLOAD = "allow_remote_screen_upload"
         private const val KEY_LISTENING_MODE = "listening_mode"
+        private const val KEY_SPEED_MODE = "speed_mode"
         private const val KEY_LAST_TASK_CHECKPOINT = "last_task_checkpoint"
         private const val KEY_ACTIVE_NETWORK_MODE = "active_network_mode"
 

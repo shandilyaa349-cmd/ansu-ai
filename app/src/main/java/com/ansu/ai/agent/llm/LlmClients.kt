@@ -50,10 +50,11 @@ private val llmJson = Json {
  * Deliberately omits HTTP body/header logging interceptors so API keys are never logged.
  */
 fun createDefaultLlmOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
-    .connectTimeout(15, TimeUnit.SECONDS)
+    .connectionPool(okhttp3.ConnectionPool(6, 5, TimeUnit.MINUTES))
+    .connectTimeout(10, TimeUnit.SECONDS)
     .readTimeout(45, TimeUnit.SECONDS)
-    .writeTimeout(20, TimeUnit.SECONDS)
-    .callTimeout(60, TimeUnit.SECONDS)
+    .writeTimeout(15, TimeUnit.SECONDS)
+    .callTimeout(55, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
     .build()
 
@@ -65,13 +66,13 @@ class LlmProviderException(
     val statusCode: Int,
     message: String,
     val retryable: Boolean = statusCode == 429 || statusCode in 500..599,
+    val retryAfterMs: Long = 0L,
     cause: Throwable? = null
 ) : IOException(message, cause)
 
 /**
- * Google Gemini REST API client (`generateContent`) supporting system instructions,
- * multi-turn history, function calling (`functionDeclarations` / `functionCall` /
- * `functionResponse`), and vision images (`inlineData` JPEG base64).
+ * Google Gemini REST API client (`generateContent` / `streamGenerateContent?alt=sse`) supporting
+ * system instructions, multi-turn history, function calling, and vision images (`inlineData` JPEG).
  */
 class GeminiClient(
     private val okHttpClient: OkHttpClient = createDefaultLlmOkHttpClient()
@@ -96,29 +97,83 @@ class GeminiClient(
         val baseUrl = settings.baseUrl.trim().ifBlank { ProviderType.GEMINI.defaultBaseUrl }.trimEnd('/')
         val rawModel = settings.model.trim().ifBlank { ProviderType.GEMINI.defaultModel }
         val model = rawModel.removePrefix("models/")
-        val url = "$baseUrl/models/$model:generateContent"
+        val useStream = onToken != null && tools.isEmpty()
+        val endpoint = if (useStream) "streamGenerateContent?alt=sse" else "generateContent"
+        val url = "$baseUrl/models/$model:$endpoint"
 
         val requestBodyJson = buildRequestPayload(messages, tools)
         val request = Request.Builder()
             .url(url)
             .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", if (useStream) "text/event-stream, application/json" else "application/json")
             .addHeader("x-goog-api-key", apiKey)
             .post(requestBodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 
-        val (code, body) = executeRequest(okHttpClient, request, apiKey)
-        if (code !in 200..299) {
-            throw LlmProviderException(
-                statusCode = code,
-                message = extractApiError(code, body, "Gemini", apiKey)
-            )
-        }
+        val startMs = System.currentTimeMillis()
+        com.ansu.ai.core.metrics.RuntimeMetrics.recordApiRequest(ProviderType.GEMINI)
 
-        val parsed = parseResponse(body, model)
-        if (parsed.text.isNotEmpty()) {
-            onToken?.invoke(parsed.text)
+        try {
+            if (useStream) {
+                val (code, retryAfterMs, streamedText, rawBody) = executeStreamingRequest(
+                    okHttpClient,
+                    request,
+                    apiKey,
+                    startMs,
+                    extractDelta = { data -> extractGeminiSseDelta(data) },
+                    onToken = onToken!!
+                )
+                if (code !in 200..299) {
+                    val msg = extractApiError(code, rawBody, "Gemini", apiKey)
+                    com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
+                        ProviderType.GEMINI,
+                        msg,
+                        isRateLimit = code == 429,
+                        rateLimitedUntilMs = if (code == 429) System.currentTimeMillis() + retryAfterMs.coerceAtLeast(15_000L) else 0L
+                    )
+                    throw LlmProviderException(code, msg, retryAfterMs = retryAfterMs)
+                }
+                val parsed = if (streamedText.isNotEmpty()) {
+                    LlmResponse(
+                        text = streamedText.trim(),
+                        providerUsed = ProviderType.GEMINI,
+                        modelUsed = model
+                    )
+                } else {
+                    parseResponse(rawBody, model).also {
+                        if (it.text.isNotEmpty()) onToken(it.text)
+                    }
+                }
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(ProviderType.GEMINI, (System.currentTimeMillis() - startMs).coerceAtLeast(0L))
+                return@withContext parsed
+            }
+
+            val (code, body, retryAfterMs) = executeRequest(okHttpClient, request, apiKey)
+            if (code !in 200..299) {
+                val msg = extractApiError(code, body, "Gemini", apiKey)
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
+                    ProviderType.GEMINI,
+                    msg,
+                    isRateLimit = code == 429,
+                    rateLimitedUntilMs = if (code == 429) System.currentTimeMillis() + retryAfterMs.coerceAtLeast(15_000L) else 0L
+                )
+                throw LlmProviderException(statusCode = code, message = msg, retryAfterMs = retryAfterMs)
+            }
+
+            val parsed = parseResponse(body, model)
+            if (parsed.text.isNotEmpty()) {
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordLlmTtft((System.currentTimeMillis() - startMs).coerceAtLeast(0L))
+                onToken?.invoke(parsed.text)
+            }
+            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(ProviderType.GEMINI, (System.currentTimeMillis() - startMs).coerceAtLeast(0L))
+            parsed
+        } catch (e: LlmProviderException) {
+            throw e
+        } catch (e: IOException) {
+            val safe = sanitizeSecret(e.message ?: "Network error", apiKey)
+            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(ProviderType.GEMINI, safe)
+            throw LlmProviderException(statusCode = 0, message = safe, retryable = true, cause = e)
         }
-        parsed
     }
 
     override suspend fun testConnection(settings: AiSettings): Result<String> = runCatching {
@@ -390,11 +445,13 @@ class OpenAiCompatClient(
 
         val url = resolveChatCompletionsUrl(settings.baseUrl, activeProvider)
         val model = settings.model.trim().ifBlank { activeProvider.defaultModel }
-        val payload = buildRequestPayload(messages, tools, model)
+        val useStream = onToken != null && tools.isEmpty()
+        val payload = buildRequestPayload(messages, tools, model, stream = useStream)
 
         val requestBuilder = Request.Builder()
             .url(url)
             .addHeader("Content-Type", "application/json")
+            .addHeader("Accept", if (useStream) "text/event-stream, application/json" else "application/json")
             .post(payload.toString().toRequestBody(JSON_MEDIA_TYPE))
 
         if (apiKey.isNotBlank()) {
@@ -406,34 +463,94 @@ class OpenAiCompatClient(
             requestBuilder.addHeader("X-Title", "Ansu AI")
         }
 
-        val (code, body) = try {
-            executeRequest(okHttpClient, requestBuilder.build(), apiKey)
+        val startMs = System.currentTimeMillis()
+        com.ansu.ai.core.metrics.RuntimeMetrics.recordApiRequest(activeProvider)
+
+        try {
+            if (useStream) {
+                val (code, retryAfterMs, streamedText, rawBody) = executeStreamingRequest(
+                    okHttpClient,
+                    requestBuilder.build(),
+                    apiKey,
+                    startMs,
+                    extractDelta = { data -> extractOpenAiSseDelta(data) },
+                    onToken = onToken!!
+                )
+                if (code !in 200..299) {
+                    val msg = extractApiError(code, rawBody, activeProvider.displayName, apiKey)
+                    com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
+                        activeProvider,
+                        msg,
+                        isRateLimit = code == 429,
+                        rateLimitedUntilMs = if (code == 429) {
+                            System.currentTimeMillis() + retryAfterMs.coerceAtLeast(15_000L)
+                        } else {
+                            0L
+                        }
+                    )
+                    throw LlmProviderException(statusCode = code, message = msg, retryAfterMs = retryAfterMs)
+                }
+                val parsed = if (streamedText.isNotEmpty()) {
+                    LlmResponse(
+                        text = streamedText.trim(),
+                        providerUsed = activeProvider,
+                        modelUsed = model
+                    )
+                } else {
+                    parseResponse(rawBody, activeProvider, model).also {
+                        if (it.text.isNotEmpty()) onToken(it.text)
+                    }
+                }
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(
+                    activeProvider,
+                    (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                )
+                return@withContext parsed
+            }
+
+            val (code, body, retryAfterMs) = executeRequest(okHttpClient, requestBuilder.build(), apiKey)
+            if (code !in 200..299) {
+                val msg = extractApiError(code, body, activeProvider.displayName, apiKey)
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
+                    activeProvider,
+                    msg,
+                    isRateLimit = code == 429,
+                    rateLimitedUntilMs = if (code == 429) {
+                        System.currentTimeMillis() + retryAfterMs.coerceAtLeast(15_000L)
+                    } else {
+                        0L
+                    }
+                )
+                throw LlmProviderException(statusCode = code, message = msg, retryAfterMs = retryAfterMs)
+            }
+
+            val parsed = parseResponse(body, activeProvider, model)
+            if (parsed.text.isNotEmpty()) {
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordLlmTtft((System.currentTimeMillis() - startMs).coerceAtLeast(0L))
+                onToken?.invoke(parsed.text)
+            }
+            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(
+                activeProvider,
+                (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+            )
+            parsed
+        } catch (e: LlmProviderException) {
+            throw e
         } catch (e: IOException) {
             val hint = if (activeProvider == ProviderType.OLLAMA) {
                 " Cannot reach Ollama at $url — verify it is running and reachable from this device."
             } else {
                 ""
             }
+            val safe = "${sanitizeSecret(e.message ?: "Network error", apiKey)}$hint"
+            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(activeProvider, safe)
             throw LlmProviderException(
                 statusCode = 0,
-                message = "${sanitizeSecret(e.message ?: "Network error", apiKey)}$hint",
+                message = safe,
                 retryable = true,
                 cause = e
             )
         }
-
-        if (code !in 200..299) {
-            throw LlmProviderException(
-                statusCode = code,
-                message = extractApiError(code, body, activeProvider.displayName, apiKey)
-            )
-        }
-
-        val parsed = parseResponse(body, activeProvider, model)
-        if (parsed.text.isNotEmpty()) {
-            onToken?.invoke(parsed.text)
-        }
-        parsed
     }
 
     override suspend fun testConnection(settings: AiSettings): Result<String> = runCatching {
@@ -460,10 +577,14 @@ class OpenAiCompatClient(
     internal fun buildRequestPayload(
         messages: List<LlmChatMessage>,
         tools: List<ToolDefinition>,
-        model: String
+        model: String,
+        stream: Boolean = false
     ): JsonObject = buildJsonObject {
         put("model", model)
         put("temperature", 0.2)
+        if (stream) {
+            put("stream", true)
+        }
 
         put("messages", buildJsonArray {
             for (msg in messages) {
@@ -643,19 +764,42 @@ class MultiProviderLlmClient(
         settings: AiSettings,
         onToken: ((String) -> Unit)?
     ): LlmResponse {
-        return when (settings.provider) {
-            ProviderType.GEMINI -> geminiClient.complete(messages, tools, settings, onToken)
-            ProviderType.GROQ,
-            ProviderType.OPENROUTER,
-            ProviderType.OPENAI_COMPATIBLE,
-            ProviderType.OLLAMA -> openAiCompatClient.complete(messages, tools, settings, onToken)
-            ProviderType.LOCAL_OFFLINE -> LlmResponse(
+        if (settings.provider == ProviderType.LOCAL_OFFLINE) {
+            return LlmResponse(
                 text = "Running in offline router mode.",
                 rawFinishReason = "LOCAL",
                 providerUsed = ProviderType.LOCAL_OFFLINE,
                 modelUsed = ProviderType.LOCAL_OFFLINE.defaultModel
             )
         }
+
+        val requiresVision = messages.any { !it.imageBase64.isNullOrBlank() }
+        val candidates = selectProviderCandidates(settings, requiresVision)
+        var lastError: LlmProviderException? = null
+
+        for (candidate in candidates) {
+            val scoped = settings.copy(
+                provider = candidate,
+                apiKey = settings.effectiveApiKey(candidate),
+                baseUrl = settings.effectiveBaseUrl(candidate),
+                model = settings.effectiveModel(candidate)
+            )
+            try {
+                return dispatchSingleProvider(candidate, messages, tools, scoped, onToken)
+            } catch (e: LlmProviderException) {
+                lastError = e
+                val shouldTryNext = settings.fallbackEnabled &&
+                    candidates.size > 1 &&
+                    (e.retryable || e.statusCode == 401 || e.statusCode == 403 || e.statusCode == 404 || e.statusCode == 429)
+                if (!shouldTryNext) throw e
+            }
+        }
+
+        throw lastError ?: LlmProviderException(
+            statusCode = 0,
+            message = "No compatible AI provider is currently available.",
+            retryable = true
+        )
     }
 
     override suspend fun testConnection(settings: AiSettings): Result<String> {
@@ -670,13 +814,93 @@ class MultiProviderLlmClient(
             )
         }
     }
+
+    private suspend fun dispatchSingleProvider(
+        provider: ProviderType,
+        messages: List<LlmChatMessage>,
+        tools: List<ToolDefinition>,
+        scopedSettings: AiSettings,
+        onToken: ((String) -> Unit)?
+    ): LlmResponse = when (provider) {
+        ProviderType.GEMINI -> geminiClient.complete(messages, tools, scopedSettings, onToken)
+        ProviderType.GROQ,
+        ProviderType.OPENROUTER,
+        ProviderType.OPENAI_COMPATIBLE,
+        ProviderType.OLLAMA -> openAiCompatClient.complete(messages, tools, scopedSettings, onToken)
+        ProviderType.LOCAL_OFFLINE -> LlmResponse(
+            text = "Running in offline router mode.",
+            rawFinishReason = "LOCAL",
+            providerUsed = ProviderType.LOCAL_OFFLINE,
+            modelUsed = ProviderType.LOCAL_OFFLINE.defaultModel
+        )
+    }
+
+    internal fun selectProviderCandidates(
+        settings: AiSettings,
+        requiresVision: Boolean,
+        nowMs: Long = System.currentTimeMillis()
+    ): List<ProviderType> {
+        val primary = settings.provider
+        if (!settings.fallbackEnabled) return listOf(primary)
+
+        val healthMap = com.ansu.ai.core.metrics.RuntimeMetrics.currentSnapshot().providerHealth
+
+        fun isConfiguredAndCompatible(provider: ProviderType): Boolean {
+            if (provider == ProviderType.LOCAL_OFFLINE) return false
+            if (provider.requiresApiKey && settings.effectiveApiKey(provider).isBlank()) return false
+            if (requiresVision) {
+                val model = settings.effectiveModel(provider)
+                if (!com.ansu.ai.core.model.modelSupportsVision(provider, model)) return false
+            }
+            return true
+        }
+
+        val orderedUnique = LinkedHashSet<ProviderType>()
+        if (isConfiguredAndCompatible(primary)) orderedUnique.add(primary)
+        for (p in settings.fallbackOrder) {
+            if (isConfiguredAndCompatible(p)) orderedUnique.add(p)
+        }
+        if (orderedUnique.isEmpty()) return listOf(primary)
+
+        val healthy = mutableListOf<ProviderType>()
+        val coolingDown = mutableListOf<ProviderType>()
+        for (p in orderedUnique) {
+            val until = healthMap[p]?.rateLimitedUntilMs ?: 0L
+            if (until > nowMs) {
+                coolingDown.add(p)
+            } else {
+                healthy.add(p)
+            }
+        }
+
+        // Prefer primary first when healthy; order remaining healthy fallbacks by lowest measured latency.
+        val sortedFallbacks = healthy
+            .filter { it != primary }
+            .sortedBy { healthMap[it]?.lastLatencyMs ?: Long.MAX_VALUE }
+
+        val result = mutableListOf<ProviderType>()
+        if (primary in healthy) result.add(primary)
+        result.addAll(sortedFallbacks)
+        if (result.isEmpty()) {
+            // All candidates are in rate-limit cooldown — try the one whose cooldown expires earliest.
+            result.addAll(coolingDown.sortedBy { healthMap[it]?.rateLimitedUntilMs ?: Long.MAX_VALUE })
+        }
+        return result
+    }
 }
+
+private data class SseStreamResult(
+    val statusCode: Int,
+    val retryAfterMs: Long,
+    val streamedText: String,
+    val rawBody: String
+)
 
 private suspend fun executeRequest(
     client: OkHttpClient,
     request: Request,
     secretToRedact: String
-): Pair<Int, String> = suspendCancellableCoroutine { cont ->
+): Triple<Int, String, Long> = suspendCancellableCoroutine { cont ->
     val call = client.newCall(request)
     cont.invokeOnCancellation { call.cancel() }
 
@@ -690,6 +914,7 @@ private suspend fun executeRequest(
 
         override fun onResponse(call: Call, response: Response) {
             response.use { res ->
+                val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"))
                 val body = try {
                     res.body?.string().orEmpty()
                 } catch (e: IOException) {
@@ -701,11 +926,139 @@ private suspend fun executeRequest(
                     return
                 }
                 if (cont.isActive) {
-                    cont.resume(res.code to body)
+                    cont.resume(Triple(res.code, body, retryAfterMs))
                 }
             }
         }
     })
+}
+
+private suspend fun executeStreamingRequest(
+    client: OkHttpClient,
+    request: Request,
+    secretToRedact: String,
+    startMs: Long,
+    extractDelta: (String) -> String,
+    onToken: (String) -> Unit
+): SseStreamResult = suspendCancellableCoroutine { cont ->
+    val call = client.newCall(request)
+    cont.invokeOnCancellation { call.cancel() }
+
+    call.enqueue(object : Callback {
+        override fun onFailure(call: Call, e: IOException) {
+            if (cont.isActive) {
+                val safeMsg = sanitizeSecret(e.message ?: "Network request failed", secretToRedact)
+                cont.resumeWithException(IOException(safeMsg, e))
+            }
+        }
+
+        override fun onResponse(call: Call, response: Response) {
+            response.use { res ->
+                val retryAfterMs = parseRetryAfterMs(res.header("Retry-After"))
+                val contentType = res.header("Content-Type").orEmpty()
+                val body = res.body
+                if (res.code !in 200..299 || !contentType.contains("text/event-stream", ignoreCase = true)) {
+                    val raw = try {
+                        body?.string().orEmpty()
+                    } catch (e: IOException) {
+                        if (cont.isActive) {
+                            cont.resumeWithException(
+                                IOException(sanitizeSecret(e.message ?: "Failed reading response", secretToRedact), e)
+                            )
+                        }
+                        return
+                    }
+                    if (cont.isActive) {
+                        cont.resume(SseStreamResult(res.code, retryAfterMs, "", raw))
+                    }
+                    return
+                }
+
+                val accumulated = StringBuilder()
+                val rawFallback = StringBuilder()
+                var ttftRecorded = false
+
+                try {
+                    val source = body?.byteStream()?.bufferedReader(Charsets.UTF_8)
+                    if (source != null) {
+                        source.useLines { lines ->
+                            for (line in lines) {
+                                if (!cont.isActive) break
+                                val trimmed = line.trim()
+                                if (trimmed.isEmpty() || trimmed.startsWith(":")) continue
+                                if (trimmed.startsWith("data:")) {
+                                    val data = trimmed.removePrefix("data:").trim()
+                                    if (data == "[DONE]" || data.isEmpty()) continue
+                                    val delta = extractDelta(data)
+                                    if (delta.isNotEmpty()) {
+                                        if (!ttftRecorded) {
+                                            ttftRecorded = true
+                                            com.ansu.ai.core.metrics.RuntimeMetrics.recordLlmTtft(
+                                                (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                                            )
+                                        }
+                                        accumulated.append(delta)
+                                        onToken(delta)
+                                    }
+                                } else {
+                                    rawFallback.appendLine(line)
+                                }
+                            }
+                        }
+                    }
+                } catch (e: IOException) {
+                    if (cont.isActive) {
+                        if (accumulated.isNotEmpty()) {
+                            cont.resume(SseStreamResult(res.code, retryAfterMs, accumulated.toString(), rawFallback.toString()))
+                        } else {
+                            cont.resumeWithException(
+                                IOException(sanitizeSecret(e.message ?: "Stream interrupted", secretToRedact), e)
+                            )
+                        }
+                    }
+                    return
+                }
+
+                if (cont.isActive) {
+                    cont.resume(SseStreamResult(res.code, retryAfterMs, accumulated.toString(), rawFallback.toString()))
+                }
+            }
+        }
+    })
+}
+
+internal fun extractGeminiSseDelta(data: String): String = runCatching {
+    val root = llmJson.parseToJsonElement(data).jsonObject
+    val parts = root["candidates"]?.jsonArray
+        ?.firstOrNull()?.jsonObject
+        ?.get("content")?.jsonObject
+        ?.get("parts")?.jsonArray
+        ?: return@runCatching ""
+    buildString {
+        for (part in parts) {
+            val text = part.jsonObject["text"]?.jsonPrimitive?.contentOrNull
+            if (!text.isNullOrEmpty()) append(text)
+        }
+    }
+}.getOrDefault("")
+
+internal fun extractOpenAiSseDelta(data: String): String = runCatching {
+    val root = llmJson.parseToJsonElement(data).jsonObject
+    val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return@runCatching ""
+    val deltaContent = choice["delta"]?.jsonObject?.get("content")
+    when (deltaContent) {
+        is JsonPrimitive -> deltaContent.contentOrNull.orEmpty()
+        is JsonArray -> deltaContent.mapNotNull { item ->
+            runCatching { item.jsonObject["text"]?.jsonPrimitive?.contentOrNull }.getOrNull()
+        }.joinToString("")
+        else -> ""
+    }
+}.getOrDefault("")
+
+internal fun parseRetryAfterMs(headerValue: String?): Long {
+    val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
+    val seconds = raw.toLongOrNull() ?: return 0L
+    return (seconds.coerceIn(0L, 300L)) * 1000L
 }
 
 private fun parseSchemaObject(rawSchema: String): JsonObject {

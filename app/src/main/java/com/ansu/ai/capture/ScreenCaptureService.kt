@@ -55,10 +55,22 @@ object ScreenCaptureHolder : ScreenCaptureProvider {
         private set
 
     @Volatile
+    var highDetail: Boolean = false
+        private set
+
+    @Volatile
     private var serviceInstance: ScreenCaptureService? = null
 
     fun updateInterval(ms: Long) {
         intervalMs = ms.coerceIn(ScreenCaptureService.MIN_INTERVAL_MS, ScreenCaptureService.MAX_INTERVAL_MS)
+    }
+
+    fun setHighDetail(enabled: Boolean) {
+        highDetail = enabled
+    }
+
+    internal fun touchFrameTimestamp(timestampMs: Long) {
+        _lastFrameTimestampMs.value = timestampMs
     }
 
     internal fun attach(service: ScreenCaptureService) {
@@ -124,6 +136,10 @@ class ScreenCaptureService : Service() {
 
     @Volatile
     private var isTearingDown: Boolean = false
+
+    private var reusablePaddedBitmap: Bitmap? = null
+    private val reusableJpegStream = ByteArrayOutputStream(32 * 1024)
+    private var lastFrameFingerprint: Long = 0L
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -291,7 +307,6 @@ class ScreenCaptureService : Service() {
             null
         } ?: return
 
-        var paddedBitmap: Bitmap? = null
         var croppedBitmap: Bitmap? = null
         var scaledBitmap: Bitmap? = null
 
@@ -315,10 +330,28 @@ class ScreenCaptureService : Service() {
             val height = image.height
             if (width <= 0 || height <= 0) return
 
+            // Skip bitmap allocation and JPEG encoding when the raw frame fingerprint is unchanged.
+            buffer.rewind()
+            val fingerprint = computeBufferFingerprint(buffer)
+            if (fingerprint != 0L && fingerprint == lastFrameFingerprint && !ScreenCaptureHolder.latestFrameBase64.value.isNullOrBlank()) {
+                ScreenCaptureHolder.touchFrameTimestamp(now)
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordFrameSkippedStatic()
+                return
+            }
+
+            val encodeStartMs = System.currentTimeMillis()
             val rowPadding = (rowStride - pixelStride * width).coerceAtLeast(0)
             val paddedWidth = width + (rowPadding / pixelStride)
 
-            paddedBitmap = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+            val reusable = reusablePaddedBitmap
+            val paddedBitmap = if (reusable != null && !reusable.isRecycled && reusable.width == paddedWidth && reusable.height == height) {
+                reusable
+            } else {
+                reusable?.takeIf { !it.isRecycled }?.recycle()
+                Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888).also {
+                    reusablePaddedBitmap = it
+                }
+            }
             buffer.rewind()
             paddedBitmap.copyPixelsFromBuffer(buffer)
 
@@ -329,12 +362,15 @@ class ScreenCaptureService : Service() {
                 paddedBitmap
             }
 
-            val finalBitmap = if (unpaddedBitmap.width > MAX_CAPTURE_WIDTH_PX) {
-                val ratio = MAX_CAPTURE_WIDTH_PX.toFloat() / unpaddedBitmap.width.toFloat()
+            val targetMaxWidth = if (ScreenCaptureHolder.highDetail) HIGH_DETAIL_WIDTH_PX else FAST_CAPTURE_WIDTH_PX
+            val jpegQuality = if (ScreenCaptureHolder.highDetail) HIGH_DETAIL_JPEG_QUALITY else FAST_JPEG_QUALITY
+
+            val finalBitmap = if (unpaddedBitmap.width > targetMaxWidth) {
+                val ratio = targetMaxWidth.toFloat() / unpaddedBitmap.width.toFloat()
                 val targetHeight = (unpaddedBitmap.height * ratio).roundToInt().coerceAtLeast(1)
                 scaledBitmap = Bitmap.createScaledBitmap(
                     unpaddedBitmap,
-                    MAX_CAPTURE_WIDTH_PX,
+                    targetMaxWidth,
                     targetHeight,
                     true
                 )
@@ -343,13 +379,17 @@ class ScreenCaptureService : Service() {
                 unpaddedBitmap
             }
 
-            val out = ByteArrayOutputStream()
-            finalBitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-            val encoded = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            reusableJpegStream.reset()
+            finalBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality, reusableJpegStream)
+            val encoded = Base64.encodeToString(reusableJpegStream.toByteArray(), Base64.NO_WRAP)
 
             // Keep frame strictly in RAM — never persisted to disk.
             if (!isTearingDown) {
+                lastFrameFingerprint = fingerprint
                 ScreenCaptureHolder.publishFrame(encoded, now)
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordCapture(
+                    (System.currentTimeMillis() - encodeStartMs).coerceAtLeast(0L)
+                )
             }
         } catch (t: Throwable) {
             Log.w(TAG, "Frame encoding failed: ${t.message}")
@@ -358,14 +398,30 @@ class ScreenCaptureService : Service() {
                 image.close()
             } catch (_: Throwable) {
             }
-            if (scaledBitmap != null && scaledBitmap !== croppedBitmap && scaledBitmap !== paddedBitmap) {
-                scaledBitmap.recycle()
+            try {
+                scaledBitmap?.takeIf { it !== reusablePaddedBitmap && !it.isRecycled }?.recycle()
+                croppedBitmap?.takeIf { it !== reusablePaddedBitmap && !it.isRecycled }?.recycle()
+            } catch (_: Throwable) {
             }
-            if (croppedBitmap != null && croppedBitmap !== paddedBitmap) {
-                croppedBitmap.recycle()
-            }
-            paddedBitmap?.recycle()
         }
+    }
+
+    /**
+     * Fast 64-sample FNV-1a hash over the raw RGBA ByteBuffer to detect unchanged frames
+     * before allocating any Bitmaps or running JPEG compression.
+     */
+    private fun computeBufferFingerprint(buffer: java.nio.ByteBuffer): Long {
+        val limit = buffer.limit()
+        if (limit <= 0) return 0L
+        var hash = -0x340d631b7bdddcdbL // FNV offset basis
+        val step = (limit / 64).coerceAtLeast(1)
+        var pos = 0
+        while (pos < limit) {
+            hash = hash xor (buffer.get(pos).toLong() and 0xFFL)
+            hash *= 0x100000001b3L // FNV prime
+            pos += step
+        }
+        return hash
     }
 
     private fun stopAndRelease(stopService: Boolean) {
@@ -401,6 +457,13 @@ class ScreenCaptureService : Service() {
         } catch (_: Throwable) {
         }
         imageReader = null
+
+        try {
+            reusablePaddedBitmap?.takeIf { !it.isRecycled }?.recycle()
+        } catch (_: Throwable) {
+        }
+        reusablePaddedBitmap = null
+        lastFrameFingerprint = 0L
 
         val proj = mediaProjection
         mediaProjection = null
@@ -444,12 +507,13 @@ class ScreenCaptureService : Service() {
     }
 
     private fun computeScaledDimensions(rawWidth: Int, rawHeight: Int): Pair<Int, Int> {
-        if (rawWidth <= MAX_CAPTURE_WIDTH_PX) {
+        val maxWidth = if (ScreenCaptureHolder.highDetail) HIGH_DETAIL_WIDTH_PX else FAST_CAPTURE_WIDTH_PX
+        if (rawWidth <= maxWidth) {
             return makeEven(rawWidth) to makeEven(rawHeight)
         }
-        val ratio = MAX_CAPTURE_WIDTH_PX.toFloat() / rawWidth.toFloat()
+        val ratio = maxWidth.toFloat() / rawWidth.toFloat()
         val targetHeight = (rawHeight * ratio).roundToInt().coerceAtLeast(2)
-        return makeEven(MAX_CAPTURE_WIDTH_PX) to makeEven(targetHeight)
+        return makeEven(maxWidth) to makeEven(targetHeight)
     }
 
     private fun makeEven(value: Int): Int {
@@ -521,8 +585,10 @@ class ScreenCaptureService : Service() {
         const val DEFAULT_INTERVAL_MS = 1200L
         const val MIN_INTERVAL_MS = 500L
         const val MAX_INTERVAL_MS = 5000L
-        private const val MAX_CAPTURE_WIDTH_PX = 720
-        private const val JPEG_QUALITY = 60
+        private const val FAST_CAPTURE_WIDTH_PX = 540
+        private const val FAST_JPEG_QUALITY = 55
+        private const val HIGH_DETAIL_WIDTH_PX = 720
+        private const val HIGH_DETAIL_JPEG_QUALITY = 65
 
         val holder: ScreenCaptureProvider = ScreenCaptureHolder
 

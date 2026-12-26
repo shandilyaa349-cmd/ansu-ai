@@ -317,6 +317,15 @@ class AppContainer(context: Context) {
             }
         }
 
+        // Sync adaptive capture detail level with the user's selected ExecutionSpeedMode.
+        scope.launch {
+            settingsStore.settings.collect { current ->
+                com.ansu.ai.capture.ScreenCaptureHolder.setHighDetail(
+                    current.speedMode == com.ansu.ai.core.model.ExecutionSpeedMode.DEEP
+                )
+            }
+        }
+
         // Mirror voice amplitude onto Floating Companion.
         scope.launch {
             voiceEngine.amplitudeFlow.collect { level ->

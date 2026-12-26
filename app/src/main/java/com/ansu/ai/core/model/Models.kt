@@ -256,6 +256,18 @@ enum class AssistantLanguage(
 }
 
 @Serializable
+enum class ExecutionSpeedMode(
+    val displayName: String,
+    val shortLabel: String,
+    val description: String
+) {
+    AUTO("Auto Mode", "AUTO", "Automatically picks Turbo, Balanced, or Deep per instruction."),
+    TURBO("Turbo Mode", "TURBO", "Instant local routing, compact context, fastest delays & lightweight reasoning."),
+    BALANCED("Balanced Mode", "BAL", "Fast speed with solid accuracy for normal multi-step tasks."),
+    DEEP("Deep Mode", "DEEP", "Full reasoning, all 68 tools, and extended history for complex tasks.")
+}
+
+@Serializable
 data class AiSettings(
     val provider: ProviderType = ProviderType.LOCAL_OFFLINE,
     val apiKey: String = "",
@@ -283,6 +295,7 @@ data class AiSettings(
     val fallbackOrder: List<ProviderType> = DEFAULT_FALLBACK_ORDER,
     val allowRemoteScreenUpload: Boolean = false,
     val listeningMode: ListeningMode = ListeningMode.PUSH_TO_TALK,
+    val speedMode: ExecutionSpeedMode = ExecutionSpeedMode.AUTO,
     val lastTaskCheckpoint: String = "",
     val activeNetworkMode: String = "AUTO"
 ) {

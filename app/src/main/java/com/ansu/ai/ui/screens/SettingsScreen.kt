@@ -384,7 +384,7 @@ fun SettingsScreen(
                 ) {
                     Text("Speech Rate", style = MaterialTheme.typography.labelLarge)
                     Text(
-                        "${String.format("%.1f", draft.speechRate)}x",
+                        "${String.format(java.util.Locale.US, "%.1f", draft.speechRate)}x",
                         style = MaterialTheme.typography.labelLarge.copy(color = AnsuColors.ElectricCyan)
                     )
                 }
@@ -477,9 +477,38 @@ fun SettingsScreen(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Rounded.Speed, contentDescription = null, tint = AnsuColors.ElectricCyan, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text("Action Speed & Screen Watch", style = MaterialTheme.typography.titleMedium)
+                    Text("Execution Speed & Screen Watch", style = MaterialTheme.typography.titleMedium)
                 }
                 Spacer(modifier = Modifier.height(8.dp))
+                Text("AI Speed Mode", style = MaterialTheme.typography.labelLarge)
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    com.ansu.ai.core.model.ExecutionSpeedMode.entries.forEach { mode ->
+                        val selected = draft.speedMode == mode
+                        FilterChip(
+                            selected = selected,
+                            onClick = { draft = draft.copy(speedMode = mode) },
+                            label = { Text(mode.displayName, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AnsuColors.ElectricCyanDim,
+                                selectedLabelColor = AnsuColors.ElectricCyan,
+                                containerColor = AnsuColors.ObsidianBg
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = AnsuColors.SubtleBorder,
+                                selectedBorderColor = AnsuColors.CyanBorder
+                            )
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(draft.speedMode.description, style = MaterialTheme.typography.bodySmall)
+                Spacer(modifier = Modifier.height(10.dp))
                 val speedLabel = when {
                     draft.actionSpeed <= 0.75f -> "Slow / Watchable"
                     draft.actionSpeed >= 1.5f -> "Fast"
@@ -491,7 +520,7 @@ fun SettingsScreen(
                 ) {
                     Text("Action Speed", style = MaterialTheme.typography.labelLarge)
                     Text(
-                        "${String.format("%.1f", draft.actionSpeed)}× · $speedLabel",
+                        "${String.format(java.util.Locale.US, "%.1f", draft.actionSpeed)}× · $speedLabel",
                         style = MaterialTheme.typography.labelLarge.copy(color = AnsuColors.ElectricCyan)
                     )
                 }

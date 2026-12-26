@@ -1135,6 +1135,14 @@ class LocalCommandRouter {
         val target = match.groupValues[1].trim().trimEnd('.', '।')
         if (target.isEmpty()) return null
         val targetLower = target.lowercase(Locale.ROOT)
+        // Avoid misrouting generic agent phrases like "start task" or "start working" as app names.
+        if (targetLower in NON_APP_OPEN_TARGETS ||
+            targetLower.startsWith("my task") ||
+            targetLower.startsWith("a task") ||
+            targetLower.startsWith("the task")
+        ) {
+            return null
+        }
         val isDeva = containsDevanagari(original)
         val isHinglish = hiMatch != null && !isDeva
 
@@ -1202,4 +1210,24 @@ class LocalCommandRouter {
         toolName = toolName,
         argsJson = args.toString()
     )
+
+    companion object {
+        private val NON_APP_OPEN_TARGETS = setOf(
+            "task",
+            "tasks",
+            "working",
+            "work",
+            "process",
+            "automation",
+            "workflow",
+            "routine",
+            "plan",
+            "step",
+            "this",
+            "it",
+            "something",
+            "now",
+            "again"
+        )
+    }
 }

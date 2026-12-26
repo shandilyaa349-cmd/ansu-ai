@@ -916,11 +916,14 @@ class FloatingAssistantService : Service(), OverlayController {
         commandInput = input
 
         val sendBtn = makeChipButton(
-            label = "Send",
-            bgColor = Color.parseColor("#0891B2"),
-            textColor = Color.WHITE
+            label = "➤",
+            bgColor = Color.parseColor("#00E5FF"),
+            textColor = Color.parseColor("#04141A")
         ) {
             submitCommandText()
+        }.apply {
+            contentDescription = "Execute instruction"
+            textSize = 15f
         }
 
         inputRow.addView(input)

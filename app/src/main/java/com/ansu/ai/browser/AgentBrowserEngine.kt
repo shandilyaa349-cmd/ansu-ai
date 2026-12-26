@@ -16,6 +16,7 @@ import android.webkit.WebViewClient
 import com.ansu.ai.core.model.BrowserController
 import com.ansu.ai.core.model.BrowserElement
 import com.ansu.ai.core.model.BrowserState
+import com.ansu.ai.core.model.ResearchResult
 import com.ansu.ai.core.model.ToolExecutionResult
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -38,6 +39,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.lang.ref.WeakReference
+import java.net.URLDecoder
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -614,6 +616,35 @@ class AgentBrowserEngine(
         return fetchHeadlessPage(normalized, maxChars).text
     }
 
+    /**
+     * Zero-API-key web research using DuckDuckGo HTML search endpoint.
+     * Parses result titles, decoded destination URLs, and snippets cleanly over Wi-Fi/mobile data.
+     */
+    suspend fun researchWeb(query: String, maxResults: Int = 5): List<ResearchResult> =
+        withContext(Dispatchers.IO) {
+            val trimmed = query.trim()
+            if (trimmed.isEmpty()) return@withContext emptyList()
+            val limit = maxResults.coerceIn(1, 15)
+            val encoded = URLEncoder.encode(trimmed, "UTF-8")
+            val searchUrl = "https://html.duckduckgo.com/html/?q=$encoded"
+            try {
+                val request = Request.Builder()
+                    .url(searchUrl)
+                    .header("User-Agent", HEADLESS_USER_AGENT)
+                    .header("Accept", "text/html,application/xhtml+xml")
+                    .header("Accept-Language", "en-IN,hi-IN;q=0.9,en-US;q=0.8,en;q=0.7")
+                    .build()
+
+                httpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@withContext emptyList()
+                    val html = response.body?.string().orEmpty()
+                    parseDuckDuckGoResults(html, limit)
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+
     private suspend fun fetchHeadlessPage(url: String, maxChars: Int): HeadlessFetchResult =
         withContext(Dispatchers.IO) {
             try {
@@ -803,6 +834,88 @@ class AgentBrowserEngine(
         private val STYLE_STRIP_REGEX = Regex("""<style\b[^>]*>.*?</style>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
         private val COMMENT_STRIP_REGEX = Regex("""<!--.*?-->""", RegexOption.DOT_MATCHES_ALL)
         private val TAG_STRIP_REGEX = Regex("""<[^>]+>""")
+        private val DDG_ANCHOR_REGEX = Regex(
+            """<a\b([^>]*\bclass="[^"]*\bresult__a\b[^"]*"[^>]*)>(.*?)</a>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        private val DDG_SNIPPET_REGEX = Regex(
+            """<(?:a|div|span)\b[^>]*\bclass="[^"]*\bresult__snippet\b[^"]*"[^>]*>(.*?)</(?:a|div|span)>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        private val HREF_ATTR_REGEX = Regex("""\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')""", RegexOption.IGNORE_CASE)
+        private val UDDG_PARAM_REGEX = Regex("""[?&]uddg=([^&]+)""")
+        private val NUMERIC_ENTITY_REGEX = Regex("""&#(\d+);""")
+
+        /**
+         * Parses DuckDuckGo HTML search results into clean [ResearchResult] items,
+         * decoding `uddg=` redirect URLs and basic HTML entities.
+         */
+        fun parseDuckDuckGoResults(html: String, maxResults: Int = 5): List<ResearchResult> {
+            val limit = maxResults.coerceIn(1, 20)
+            val anchorMatches = DDG_ANCHOR_REGEX.findAll(html).toList()
+            if (anchorMatches.isEmpty()) return emptyList()
+
+            val results = mutableListOf<ResearchResult>()
+            for (i in anchorMatches.indices) {
+                if (results.size >= limit) break
+                val match = anchorMatches[i]
+                val attrs = match.groupValues[1]
+                val rawTitle = match.groupValues[2]
+
+                val hrefMatch = HREF_ATTR_REGEX.find(attrs) ?: continue
+                val rawHref = (hrefMatch.groupValues[1].ifEmpty { hrefMatch.groupValues[2] })
+                    .replace("&amp;", "&")
+                    .trim()
+                val resolvedUrl = resolveDuckDuckGoUrl(rawHref) ?: continue
+
+                val title = cleanSnippetText(rawTitle)
+                if (title.isBlank()) continue
+
+                val sliceStart = match.range.last + 1
+                val sliceEnd = if (i + 1 < anchorMatches.size) anchorMatches[i + 1].range.first else html.length
+                val snippetHtml = if (sliceStart < sliceEnd) {
+                    DDG_SNIPPET_REGEX.find(html.substring(sliceStart, sliceEnd))?.groupValues?.getOrNull(1).orEmpty()
+                } else {
+                    ""
+                }
+                val snippet = cleanSnippetText(snippetHtml).take(320)
+
+                results.add(ResearchResult(title = title, url = resolvedUrl, snippet = snippet))
+            }
+            return results
+        }
+
+        private fun resolveDuckDuckGoUrl(rawHref: String): String? {
+            if (rawHref.isBlank() || rawHref.startsWith("javascript:", ignoreCase = true)) return null
+            if (rawHref.contains("duckduckgo.com/y.js", ignoreCase = true)) return null
+
+            val uddgEncoded = UDDG_PARAM_REGEX.find(rawHref)?.groupValues?.getOrNull(1)
+            val decoded = if (uddgEncoded != null) {
+                runCatching { URLDecoder.decode(uddgEncoded, "UTF-8") }.getOrDefault(uddgEncoded)
+            } else if (rawHref.startsWith("//")) {
+                "https:$rawHref"
+            } else {
+                rawHref
+            }
+
+            return decoded.takeIf { it.startsWith("http://") || it.startsWith("https://") }
+        }
+
+        private fun cleanSnippetText(rawHtml: String): String {
+            val noTags = TAG_STRIP_REGEX.replace(rawHtml, "")
+            val decodedBasic = noTags
+                .replace("&nbsp;", " ")
+                .replace("&amp;", "&")
+                .replace("&lt;", "<")
+                .replace("&gt;", ">")
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&#x27;", "'")
+            val decodedNum = NUMERIC_ENTITY_REGEX.replace(decodedBasic) { m ->
+                m.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: m.value
+            }
+            return decodedNum.replace(Regex("\\s+"), " ").trim()
+        }
 
         fun normalizeUrl(raw: String): String {
             val trimmed = raw.trim()

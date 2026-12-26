@@ -70,6 +70,7 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.ansu.ai.core.model.AiSettings
+import com.ansu.ai.core.model.AssistantLanguage
 import com.ansu.ai.core.model.AutonomyMode
 import com.ansu.ai.core.model.ProviderType
 import com.ansu.ai.di.AppContainer
@@ -407,6 +408,33 @@ fun SettingsScreen(
                         inactiveTrackColor = AnsuColors.ObsidianHigher
                     )
                 )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text("Language (EN / HI / Hinglish)", style = MaterialTheme.typography.labelLarge)
+                Spacer(modifier = Modifier.height(6.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AssistantLanguage.entries.forEach { lang ->
+                        val selected = draft.language == lang
+                        FilterChip(
+                            selected = selected,
+                            onClick = { draft = draft.copy(language = lang) },
+                            label = { Text(lang.displayName, style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AnsuColors.ElectricCyanDim,
+                                selectedLabelColor = AnsuColors.ElectricCyan,
+                                containerColor = AnsuColors.ObsidianBg
+                            ),
+                            border = FilterChipDefaults.filterChipBorder(
+                                enabled = true,
+                                selected = selected,
+                                borderColor = AnsuColors.SubtleBorder,
+                                selectedBorderColor = AnsuColors.CyanBorder
+                            )
+                        )
+                    }
+                }
             }
         }
 
@@ -418,7 +446,14 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Text("Safety & Autonomy", style = MaterialTheme.typography.titleMedium)
                 }
-                Spacer(modifier = Modifier.height(10.dp))
+                Spacer(modifier = Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Manual Takeover Auto-Pause",
+                    subtitle = "Automatically pause AI actions the moment you tap or scroll the screen yourself",
+                    checked = draft.manualTakeoverAutoPause,
+                    onCheckedChange = { draft = draft.copy(manualTakeoverAutoPause = it) }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     AutonomyMode.entries.forEach { mode ->
                         val selected = draft.autonomyMode == mode

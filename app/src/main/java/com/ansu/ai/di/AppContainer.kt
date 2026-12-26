@@ -24,6 +24,7 @@ import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.settings.SettingsStore
 import com.ansu.ai.data.db.AnsuDatabase
 import com.ansu.ai.data.repository.MemoryRepositoryImpl
+import com.ansu.ai.docs.DocumentStudioEngine
 import com.ansu.ai.files.FileManagerEngine
 import com.ansu.ai.overlay.FloatingAssistantService
 import com.ansu.ai.overlay.OverlayBridge
@@ -73,6 +74,7 @@ class AppContainer(context: Context) {
     val browserEngine: AgentBrowserEngine = AgentBrowserEngine(appContext)
     val codeStudioEngine: CodeStudioEngine = CodeStudioEngine(appContext)
     val fileManagerEngine: FileManagerEngine = FileManagerEngine(appContext)
+    val documentStudioEngine: DocumentStudioEngine = DocumentStudioEngine(appContext)
 
     val llmClient: MultiProviderLlmClient = MultiProviderLlmClient(settingsStore)
     val safetyGuardian: SafetyGuardian = SafetyGuardian()
@@ -106,7 +108,9 @@ class AppContainer(context: Context) {
             val clamped = speed.coerceIn(0.5f, 2.0f)
             settingsStore.update { it.copy(actionSpeed = clamped) }
             ScreenControllerHolder.setActionSpeed(clamped)
-        }
+        },
+        documentController = documentStudioEngine,
+        webResearcher = { query, maxResults -> browserEngine.researchWeb(query, maxResults) }
     )
 
     val orchestrator: AgentOrchestrator = AgentOrchestrator(
@@ -124,10 +128,22 @@ class AppContainer(context: Context) {
 
     init {
         wireOverlayCallbacks()
+        wireManualTakeover()
         observeSubsystems()
         refreshPermissions()
         scope.launch(Dispatchers.IO) {
             runCatching { codeStudioEngine.refreshProjects() }
+        }
+    }
+
+    private fun wireManualTakeover() {
+        ScreenControllerHolder.isAgentActingProvider = {
+            orchestrator.state.value == AssistantState.ACTING
+        }
+        ScreenControllerHolder.onManualTakeoverDetected = {
+            orchestrator.manualTakeover("Manual touch detected — paused")
+            OverlayBridge.showOverlayMessage("Manual takeover — paused")
+            notifyUser("Manual touch detected — Ansu paused.")
         }
     }
 
@@ -176,6 +192,12 @@ class AppContainer(context: Context) {
                 orchestrator.injectCorrection(clean)
                 OverlayBridge.showOverlayMessage("Steering: ${clean.take(60)}")
             }
+        }
+
+        OverlayBridge.onTakeOverRequested = {
+            orchestrator.manualTakeover("You took control — paused")
+            OverlayBridge.showOverlayMessage("Manual takeover — paused")
+            notifyUser("Manual takeover — Ansu paused.")
         }
 
         OverlayBridge.onApprovalDecision = { callId, approved ->
@@ -338,12 +360,14 @@ class AppContainer(context: Context) {
             }
         }
 
-        // Apply live voice, gesture speed, annotation style, and screen-watch interval settings.
+        // Apply live voice, language, gesture speed, manual takeover, annotation style, and screen-watch interval settings.
         scope.launch {
             settingsStore.settings.collect { current ->
                 voiceEngine.setAutoListen(current.autoListen && current.voiceEnabled)
                 voiceEngine.setSpeechRate(current.speechRate)
+                voiceEngine.setLanguage(current.language)
                 ScreenControllerHolder.setActionSpeed(current.actionSpeed)
+                ScreenControllerHolder.manualTakeoverEnabled = current.manualTakeoverAutoPause
                 ScreenCaptureService.updateInterval(current.screenWatchIntervalMs)
                 OverlayBridge.updateAnnotationStyle(
                     textColor = current.annotationTextColor,
@@ -360,6 +384,10 @@ class AppContainer(context: Context) {
 
     fun setAttachScreenNext(enabled: Boolean) {
         _attachScreenNext.value = enabled
+    }
+
+    fun setOverlayMinimized(minimized: Boolean) {
+        overlayController.setMinimized(minimized)
     }
 
     fun openAssistant() {

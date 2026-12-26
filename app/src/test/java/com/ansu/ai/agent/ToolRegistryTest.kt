@@ -45,7 +45,7 @@ class ToolRegistryTest {
         val registry = ToolRegistry()
         val defs = registry.allDefinitions()
 
-        assertTrue("Expected at least 28 tools, got ${defs.size}", defs.size >= 28)
+        assertEquals("Expected 67 registered tools", 67, defs.size)
 
         val names = defs.map { it.name }
         assertEquals("Tool names must be unique", names.size, names.toSet().size)
@@ -55,13 +55,16 @@ class ToolRegistryTest {
         assertTrue(AgentRole.PHONE in rolesPresent)
         assertTrue(AgentRole.BROWSER in rolesPresent)
         assertTrue(AgentRole.CODER in rolesPresent)
+        assertTrue(AgentRole.DOCS in rolesPresent)
         assertTrue(AgentRole.MEMORY in rolesPresent)
         assertTrue(AgentRole.FILES in rolesPresent)
         assertTrue(AgentRole.ORCHESTRATOR in rolesPresent)
 
         val expectedNewTools = listOf(
             "file_list", "file_read", "file_write", "file_delete", "file_mkdir", "file_search",
-            "configure_annotations", "set_action_speed"
+            "configure_annotations", "set_action_speed", "minimize_assistant",
+            "web_research",
+            "doc_create_document", "doc_create_spreadsheet", "doc_create_presentation", "doc_list", "doc_delete"
         )
         for (toolName in expectedNewTools) {
             assertTrue("Expected tool '$toolName' to be registered", toolName in names)

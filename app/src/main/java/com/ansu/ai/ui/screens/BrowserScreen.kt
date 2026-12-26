@@ -8,6 +8,7 @@ import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +24,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
@@ -37,6 +39,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.TouchApp
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -69,6 +72,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ansu.ai.core.model.ResearchResult
 import com.ansu.ai.di.AppContainer
 import com.ansu.ai.ui.components.EmptyStatePanel
 import com.ansu.ai.ui.components.StatusPill
@@ -87,7 +91,9 @@ fun BrowserScreen(
 
     var addressText by remember { mutableStateOf(browserState.url.ifBlank { "https://duckduckgo.com" }) }
     var drawerOpen by remember { mutableStateOf(false) }
-    var drawerTab by remember { mutableIntStateOf(0) } // 0 = Elements, 1 = Console
+    var drawerTab by remember { mutableIntStateOf(0) } // 0 = Elements, 1 = Console, 2 = Research
+    var isResearching by remember { mutableStateOf(false) }
+    var researchResults by remember { mutableStateOf<List<ResearchResult>>(emptyList()) }
 
     LaunchedEffect(browserState.url) {
         if (browserState.url.isNotBlank()) {
@@ -202,7 +208,9 @@ fun BrowserScreen(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -237,6 +245,46 @@ fun BrowserScreen(
                             Text(
                                 "Ask AI to Read",
                                 style = MaterialTheme.typography.labelMedium.copy(color = Color(0xFFE4D8FF))
+                            )
+                        }
+                    }
+
+                    Surface(
+                        onClick = {
+                            val raw = addressText.trim()
+                            val query = if (raw.startsWith("http", ignoreCase = true)) {
+                                browserState.title.ifBlank { raw }
+                            } else {
+                                raw
+                            }.ifBlank { "latest AI news" }
+                            drawerOpen = true
+                            drawerTab = 2
+                            isResearching = true
+                            scope.launch {
+                                researchResults = runCatching {
+                                    container.browserEngine.researchWeb(query, maxResults = 5)
+                                }.getOrDefault(emptyList())
+                                isResearching = false
+                            }
+                        },
+                        shape = RoundedCornerShape(50),
+                        color = AnsuColors.SignalMintDim,
+                        border = BorderStroke(1.dp, AnsuColors.SignalMint.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                Icons.Rounded.Search,
+                                contentDescription = null,
+                                tint = AnsuColors.SignalMint,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                "Research",
+                                style = MaterialTheme.typography.labelMedium.copy(color = AnsuColors.SignalMint)
                             )
                         }
                     }
@@ -349,12 +397,17 @@ fun BrowserScreen(
                             Tab(
                                 selected = drawerTab == 0,
                                 onClick = { drawerTab = 0 },
-                                text = { Text("Elements (${browserState.elements.size})", style = MaterialTheme.typography.labelMedium) }
+                                text = { Text("Elements (${browserState.elements.size})", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                             )
                             Tab(
                                 selected = drawerTab == 1,
                                 onClick = { drawerTab = 1 },
-                                text = { Text("Console (${browserState.consoleLogs.size})", style = MaterialTheme.typography.labelMedium) }
+                                text = { Text("Console (${browserState.consoleLogs.size})", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
+                            )
+                            Tab(
+                                selected = drawerTab == 2,
+                                onClick = { drawerTab = 2 },
+                                text = { Text("Research (${researchResults.size})", style = MaterialTheme.typography.labelSmall, maxLines = 1) }
                             )
                         }
                         if (drawerTab == 1 && browserState.consoleLogs.isNotEmpty()) {
@@ -373,78 +426,171 @@ fun BrowserScreen(
                         }
                     }
 
-                    if (drawerTab == 0) {
-                        if (browserState.elements.isEmpty()) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(14.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("No elements indexed yet.", style = MaterialTheme.typography.bodySmall)
-                                TextButton(onClick = { scope.launch { container.browserEngine.extractPage(6000) } }) {
-                                    Text("Index Page", color = AnsuColors.ElectricCyan)
+                    when (drawerTab) {
+                        0 -> {
+                            if (browserState.elements.isEmpty()) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text("No elements indexed yet.", style = MaterialTheme.typography.bodySmall)
+                                    TextButton(onClick = { scope.launch { container.browserEngine.extractPage(6000) } }) {
+                                        Text("Index Page", color = AnsuColors.ElectricCyan)
+                                    }
                                 }
-                            }
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                items(browserState.elements, key = { "${it.index}_${it.tag}_${it.text}" }) { el ->
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = AnsuColors.ObsidianElevated,
-                                        border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clickable {
-                                                scope.launch {
-                                                    val res = container.browserEngine.clickElement(el.index)
-                                                    container.notifyUser(if (res.success) "Clicked #${el.index}" else res.error ?: "Click failed")
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    items(browserState.elements, key = { "${it.index}_${it.tag}_${it.text}" }) { el ->
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = AnsuColors.ObsidianElevated,
+                                            border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    scope.launch {
+                                                        val res = container.browserEngine.clickElement(el.index)
+                                                        container.notifyUser(if (res.success) "Clicked #${el.index}" else res.error ?: "Click failed")
+                                                    }
                                                 }
-                                            }
-                                    ) {
-                                        Row(
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            StatusPill(text = "#${el.index} ${el.tag}", accent = AnsuColors.ElectricCyan)
-                                            Text(
-                                                text = el.text.ifBlank { el.placeholder.ifBlank { el.href.ifBlank { el.type } } },
-                                                style = MaterialTheme.typography.bodySmall.copy(color = AnsuColors.TextPrimary),
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                                modifier = Modifier.weight(1f)
-                                            )
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                StatusPill(text = "#${el.index} ${el.tag}", accent = AnsuColors.ElectricCyan)
+                                                Text(
+                                                    text = el.text.ifBlank { el.placeholder.ifBlank { el.href.ifBlank { el.type } } },
+                                                    style = MaterialTheme.typography.bodySmall.copy(color = AnsuColors.TextPrimary),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
-                    } else {
-                        if (browserState.consoleLogs.isEmpty()) {
-                            EmptyStatePanel(
-                                icon = Icons.Rounded.Terminal,
-                                title = "Console is clean",
-                                subtitle = "JavaScript logs and errors from the page will appear here.",
-                                modifier = Modifier.padding(vertical = 8.dp)
-                            )
-                        } else {
-                            LazyColumn(
-                                contentPadding = PaddingValues(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                items(browserState.consoleLogs) { log ->
-                                    Text(
-                                        text = log,
-                                        style = MaterialTheme.typography.bodySmall.copy(
-                                            fontFamily = FontFamily.Monospace,
-                                            color = if (log.contains("ERROR", ignoreCase = true)) AnsuColors.SignalRose else AnsuColors.TextSecondary
+
+                        1 -> {
+                            if (browserState.consoleLogs.isEmpty()) {
+                                EmptyStatePanel(
+                                    icon = Icons.Rounded.Terminal,
+                                    title = "Console is clean",
+                                    subtitle = "JavaScript logs and errors from the page will appear here.",
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    items(browserState.consoleLogs) { log ->
+                                        Text(
+                                            text = log,
+                                            style = MaterialTheme.typography.bodySmall.copy(
+                                                fontFamily = FontFamily.Monospace,
+                                                color = if (log.contains("ERROR", ignoreCase = true)) AnsuColors.SignalRose else AnsuColors.TextSecondary
+                                            )
                                         )
-                                    )
+                                    }
+                                }
+                            }
+                        }
+
+                        else -> {
+                            if (isResearching) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(18.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = AnsuColors.SignalMint)
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text("Researching DuckDuckGo sources…", style = MaterialTheme.typography.bodySmall)
+                                }
+                            } else if (researchResults.isEmpty()) {
+                                EmptyStatePanel(
+                                    icon = Icons.Rounded.Search,
+                                    title = "No research results yet",
+                                    subtitle = "Enter a topic in the search bar and tap Research for multi-source results.",
+                                    accent = AnsuColors.SignalMint,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                )
+                            } else {
+                                LazyColumn(
+                                    contentPadding = PaddingValues(10.dp),
+                                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    item(key = "research_ai_summarize") {
+                                        Surface(
+                                            onClick = {
+                                                val digest = researchResults.joinToString("\n\n") {
+                                                    "- ${it.title} (${it.url})\n  ${it.snippet}"
+                                                }
+                                                container.submitPrompt(
+                                                    text = "Summarize these research findings concisely:\n\n$digest",
+                                                    navigateToAssistant = true
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = AnsuColors.NeuralVioletDim,
+                                            border = BorderStroke(1.dp, AnsuColors.VioletBorder),
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.Center
+                                            ) {
+                                                Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = AnsuColors.NeuralViolet, modifier = Modifier.size(14.dp))
+                                                Spacer(modifier = Modifier.width(6.dp))
+                                                Text(
+                                                    "Ask AI to Summarize ${researchResults.size} Sources",
+                                                    style = MaterialTheme.typography.labelMedium.copy(color = Color(0xFFE4D8FF))
+                                                )
+                                            }
+                                        }
+                                    }
+                                    items(researchResults, key = { it.url + it.title }) { item ->
+                                        Surface(
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = AnsuColors.ObsidianElevated,
+                                            border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable {
+                                                    scope.launch { container.browserEngine.navigate(item.url) }
+                                                }
+                                        ) {
+                                            Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)) {
+                                                Text(
+                                                    text = item.title,
+                                                    style = MaterialTheme.typography.labelLarge.copy(color = AnsuColors.ElectricCyan),
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                if (item.snippet.isNotBlank()) {
+                                                    Text(
+                                                        text = item.snippet,
+                                                        style = MaterialTheme.typography.bodySmall.copy(color = AnsuColors.TextSecondary),
+                                                        maxLines = 2,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }

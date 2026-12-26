@@ -257,4 +257,122 @@ class MemoryExtractorTest {
         )
         assertEquals("", MemoryExtractor.formatForPrompt(emptyList()))
     }
+
+    @Test
+    fun extractsHinglishDirectivesIdentityPreferencesAndLocation() {
+        val yaadRakho = MemoryExtractor.extract("Yaad rakho ki mujhe dark mode pasand hai.", nowMs)
+        assertEquals(1, yaadRakho.size)
+        assertEquals("preference", yaadRakho.first().category)
+        assertEquals("mujhe dark mode pasand hai", yaadRakho.first().content)
+
+        val yaadRakhna = MemoryExtractor.extract("Yaad rakhna meri meeting kal subah 10 baje hai", nowMs)
+        assertEquals(1, yaadRakhna.size)
+        assertEquals("reminder", yaadRakhna.first().category)
+        assertEquals("meri meeting kal subah 10 baje hai", yaadRakhna.first().content)
+
+        val bhoolnaMat = MemoryExtractor.extract("Bhoolna mat ki kal flight hai", nowMs)
+        assertEquals(1, bhoolnaMat.size)
+        assertEquals("reminder", bhoolnaMat.first().category)
+        assertEquals("kal flight hai", bhoolnaMat.first().content)
+
+        val naam = MemoryExtractor.extract("Mera naam Aarav hai.", nowMs)
+        assertEquals(1, naam.size)
+        assertEquals("identity", naam.first().category)
+        assertEquals("User's name is Aarav", naam.first().content)
+
+        val bulao = MemoryExtractor.extract("Mujhe Sunny bulao!", nowMs)
+        assertEquals(1, bulao.size)
+        assertEquals("identity", bulao.first().category)
+        assertEquals("User prefers to be called Sunny", bulao.first().content)
+
+        val pasand = MemoryExtractor.extract("Mujhe masala chai pasand hai", nowMs)
+        assertEquals(1, pasand.size)
+        assertEquals("preference", pasand.first().category)
+        assertEquals("User likes masala chai", pasand.first().content)
+
+        val napasand = MemoryExtractor.extract("Mujhe loud alarm pasand nahi hai", nowMs)
+        assertEquals(1, napasand.size)
+        assertEquals("preference", napasand.first().category)
+        assertEquals("User dislikes loud alarm", napasand.first().content)
+
+        val fav = MemoryExtractor.extract("Mera favourite khana biryani hai", nowMs)
+        assertEquals(1, fav.size)
+        assertEquals("preference", fav.first().category)
+        assertEquals("User's favorite khana is biryani", fav.first().content)
+
+        val locHun = MemoryExtractor.extract("Main Jaipur mein rehta hun.", nowMs)
+        assertEquals(1, locHun.size)
+        assertEquals("location", locHun.first().category)
+        assertEquals("User lives in Jaipur", locHun.first().content)
+
+        val locHoon = MemoryExtractor.extract("Main Pune mein rehti hoon", nowMs)
+        assertEquals(1, locHoon.size)
+        assertEquals("location", locHoon.first().category)
+        assertEquals("User lives in Pune", locHoon.first().content)
+    }
+
+    @Test
+    fun extractsDevanagariHindiStatementsAndSkipsQuestions() {
+        val yaad = MemoryExtractor.extract("याद रखो कि कल सुबह मेरी मीटिंग है।", nowMs)
+        assertEquals(1, yaad.size)
+        assertEquals("reminder", yaad.first().category)
+        assertEquals("कल सुबह मेरी मीटिंग है", yaad.first().content)
+        assertTrue(yaad.first().tags.contains("मीटिंग"))
+
+        val naam = MemoryExtractor.extract("मेरा नाम रोहन है।", nowMs)
+        assertEquals(1, naam.size)
+        assertEquals("identity", naam.first().category)
+        assertEquals("User's name is रोहन", naam.first().content)
+
+        val pasand = MemoryExtractor.extract("मुझे फ़िल्टर कॉफ़ी पसंद है।", nowMs)
+        assertEquals(1, pasand.size)
+        assertEquals("preference", pasand.first().category)
+        assertEquals("User likes फ़िल्टर कॉफ़ी", pasand.first().content)
+
+        val loc = MemoryExtractor.extract("मैं दिल्ली में रहता हूँ।", nowMs)
+        assertEquals(1, loc.size)
+        assertEquals("location", loc.first().category)
+        assertEquals("User lives in दिल्ली", loc.first().content)
+
+        val locFem = MemoryExtractor.extract("मैं जयपुर में रहती हूं", nowMs)
+        assertEquals(1, locFem.size)
+        assertEquals("location", locFem.first().category)
+        assertEquals("User lives in जयपुर", locFem.first().content)
+
+        // Interrogative sentences without '?' should not pollute memory
+        assertTrue(MemoryExtractor.extract("Mera naam kya hai").isEmpty())
+        assertTrue(MemoryExtractor.extract("मेरा नाम क्या है").isEmpty())
+        assertTrue(MemoryExtractor.extract("Main kahan rehta hun").isEmpty())
+    }
+
+    @Test
+    fun hindiTokenizationAndRelevanceRankingPreserveDevanagariMatras() {
+        val coffeeMem = MemoryExtractor.extract("मुझे कॉफ़ी पसंद है।", nowMs).single()
+        val delhiMem = MemoryExtractor.extract("मैं दिल्ली में रहता हूँ।", nowMs).single()
+        val meetingMem = MemoryExtractor.extract("याद रखो कि कल सुबह मेरी मीटिंग है।", nowMs).single()
+
+        val tokens = MemoryExtractor.tokenize("मैं दिल्ली में मीटिंग के लिए हूँ", dropStopwords = true)
+        assertTrue("Expected token दिल्ली in $tokens", tokens.contains("दिल्ली"))
+        assertTrue("Expected token मीटिंग in $tokens", tokens.contains("मीटिंग"))
+
+        val rankedCoffee = MemoryExtractor.rankRelevant(
+            query = "कॉफ़ी",
+            items = listOf(delhiMem, meetingMem, coffeeMem),
+            limit = 5,
+            nowMs = nowMs
+        )
+        assertEquals(listOf(coffeeMem.id), rankedCoffee.map { it.id })
+
+        val rankedDelhi = MemoryExtractor.rankRelevant(
+            query = "दिल्ली",
+            items = listOf(coffeeMem, meetingMem, delhiMem),
+            limit = 5,
+            nowMs = nowMs
+        )
+        assertEquals(listOf(delhiMem.id), rankedDelhi.map { it.id })
+        assertTrue(
+            MemoryExtractor.scoreRelevance("मीटिंग", meetingMem, nowMs) >
+                MemoryExtractor.scoreRelevance("मीटिंग", delhiMem, nowMs)
+        )
+    }
 }

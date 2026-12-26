@@ -88,6 +88,7 @@ interface VoiceController {
     fun stopListening()
     fun speak(text: String, rate: Float = 1.0f, onDone: (() -> Unit)? = null)
     fun stopSpeaking()
+    fun setLanguage(language: AssistantLanguage) {}
     fun release()
 }
 
@@ -103,6 +104,7 @@ interface OverlayController {
     fun clearAnnotations()
     fun showApprovalCard(request: ApprovalRequest, onDecision: (approved: Boolean) -> Unit)
     fun hideApprovalCard()
+    fun setMinimized(minimized: Boolean) {}
 }
 
 interface BrowserController {
@@ -167,6 +169,26 @@ interface FileManagerController {
     suspend fun deleteFile(relativePath: String): ToolExecutionResult
     suspend fun createDirectory(relativePath: String): ToolExecutionResult
     suspend fun searchFiles(query: String): List<WorkspaceFileInfo>
+}
+
+interface DocumentController {
+    suspend fun listDocuments(): List<CreatedDocumentInfo>
+    suspend fun createDocument(
+        title: String,
+        content: String,
+        format: String = "docx"
+    ): ToolExecutionResult
+    suspend fun createSpreadsheet(
+        title: String,
+        headers: List<String>,
+        rows: List<List<String>>,
+        format: String = "xlsx"
+    ): ToolExecutionResult
+    suspend fun createPresentation(
+        title: String,
+        slides: List<Pair<String, List<String>>>
+    ): ToolExecutionResult
+    suspend fun deleteDocument(relativePath: String): ToolExecutionResult
 }
 
 interface AgentOrchestratorApi {

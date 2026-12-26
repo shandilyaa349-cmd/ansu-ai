@@ -3,6 +3,7 @@ package com.ansu.ai.core.settings
 import android.content.Context
 import android.content.SharedPreferences
 import com.ansu.ai.core.model.AiSettings
+import com.ansu.ai.core.model.AssistantLanguage
 import com.ansu.ai.core.model.AutonomyMode
 import com.ansu.ai.core.model.ProviderType
 import com.ansu.ai.core.model.SettingsRepository
@@ -65,6 +66,8 @@ class SettingsStore(
             .putString(KEY_ANNOTATION_TEXT_COLOR, sanitized.annotationTextColor)
             .putString(KEY_ANNOTATION_BG_COLOR, sanitized.annotationBgColor)
             .putString(KEY_ANNOTATION_ACCENT_COLOR, sanitized.annotationAccentColor)
+            .putString(KEY_LANGUAGE, sanitized.language.name)
+            .putBoolean(KEY_MANUAL_TAKEOVER_AUTO_PAUSE, sanitized.manualTakeoverAutoPause)
             .apply()
         _settings.value = sanitized
     }
@@ -94,6 +97,10 @@ class SettingsStore(
             ?.let { runCatching { AutonomyMode.valueOf(it) }.getOrNull() }
             ?: AutonomyMode.BALANCED
 
+        val language = prefs.getString(KEY_LANGUAGE, null)
+            ?.let { runCatching { AssistantLanguage.valueOf(it) }.getOrNull() }
+            ?: AssistantLanguage.AUTO_HINGLISH
+
         return AiSettings(
             provider = provider,
             apiKey = apiKey,
@@ -122,7 +129,9 @@ class SettingsStore(
             annotationAccentColor = prefs.getString(KEY_ANNOTATION_ACCENT_COLOR, null)
                 ?.trim()
                 ?.takeIf { it.isNotBlank() }
-                ?: DEFAULT_ANNOTATION_ACCENT_COLOR
+                ?: DEFAULT_ANNOTATION_ACCENT_COLOR,
+            language = language,
+            manualTakeoverAutoPause = prefs.getBoolean(KEY_MANUAL_TAKEOVER_AUTO_PAUSE, true)
         )
     }
 
@@ -146,6 +155,8 @@ class SettingsStore(
         private const val KEY_ANNOTATION_TEXT_COLOR = "annotation_text_color"
         private const val KEY_ANNOTATION_BG_COLOR = "annotation_bg_color"
         private const val KEY_ANNOTATION_ACCENT_COLOR = "annotation_accent_color"
+        private const val KEY_LANGUAGE = "language"
+        private const val KEY_MANUAL_TAKEOVER_AUTO_PAUSE = "manual_takeover_auto_pause"
 
         private const val DEFAULT_ANNOTATION_TEXT_COLOR = "#E6FBFF"
         private const val DEFAULT_ANNOTATION_BG_COLOR = "#E60F1420"

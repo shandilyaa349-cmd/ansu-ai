@@ -85,8 +85,15 @@ class FloatingAssistantService : Service(), OverlayController {
     private var approvalCardView: View? = null
     private var approvalCardParams: WindowManager.LayoutParams? = null
 
+    private var miniHandleView: View? = null
+    private var miniHandleParams: WindowManager.LayoutParams? = null
+
     private var isPaused: Boolean = false
+    private var isMinimized: Boolean = false
+    private var orbOnRightEdge: Boolean = true
+    private var lastOrbY: Int = -1
     private var isOrbAttached: Boolean = false
+    private var isMiniHandleAttached: Boolean = false
     private var isSubtitleAttached: Boolean = false
     private var isCommandBarAttached: Boolean = false
     private var isApprovalAttached: Boolean = false
@@ -132,6 +139,10 @@ class FloatingAssistantService : Service(), OverlayController {
 
     override fun hideApprovalCard() {
         OverlayBridge.hideApproval()
+    }
+
+    override fun setMinimized(minimized: Boolean) {
+        OverlayBridge.setMinimized(minimized)
     }
 
     // --- Service lifecycle ---
@@ -226,9 +237,17 @@ class FloatingAssistantService : Service(), OverlayController {
         serviceScope.launch {
             OverlayBridge.assistantState.collect { state ->
                 orbView?.setAssistantState(state)
-                if (isOrbAttached) {
+                if (!isMinimized) {
+                    updateSubtitleView(OverlayBridge.subtitle.value)
+                }
+                if (isOrbAttached || isMiniHandleAttached) {
                     notificationManager?.notify(NOTIFICATION_ID, buildNotification())
                 }
+            }
+        }
+        serviceScope.launch {
+            OverlayBridge.isMinimized.collect { minimized ->
+                applyMinimizedState(minimized)
             }
         }
         serviceScope.launch {
@@ -240,7 +259,10 @@ class FloatingAssistantService : Service(), OverlayController {
                     if (paused) {
                         annotationManager.clearAnnotations()
                     }
-                    if (isOrbAttached) {
+                    if (!isMinimized) {
+                        updateSubtitleView(OverlayBridge.subtitle.value)
+                    }
+                    if (isOrbAttached || isMiniHandleAttached) {
                         notificationManager?.notify(NOTIFICATION_ID, buildNotification())
                     }
                 }
@@ -427,8 +449,15 @@ class FloatingAssistantService : Service(), OverlayController {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screenW - orbSizePx - marginPx
-            y = (screenH * 0.38f).toInt()
+            x = if (orbOnRightEdge) {
+                (screenW - orbSizePx - marginPx).coerceAtLeast(0)
+            } else {
+                marginPx
+            }
+            val minY = (TOP_SAFE_DP * dp).toInt()
+            val maxY = (screenH - orbSizePx - BOTTOM_SAFE_DP * dp).toInt().coerceAtLeast(minY)
+            y = (if (lastOrbY >= 0) lastOrbY else (screenH * 0.38f).toInt()).coerceIn(minY, maxY)
+            lastOrbY = y
         }
 
         val gestureDetector = GestureDetector(
@@ -447,10 +476,9 @@ class FloatingAssistantService : Service(), OverlayController {
                 }
 
                 override fun onDoubleTap(e: MotionEvent): Boolean {
+                    // Double-tap minimizes companion into edge handle (Stop button stops explicitly).
                     view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                    OverlayBridge.emitStopRequested()
-                    stopForegroundCompat()
-                    stopSelf()
+                    setMinimized(true)
                     return true
                 }
 
@@ -492,6 +520,8 @@ class FloatingAssistantService : Service(), OverlayController {
                         val maxY = (curH - orbSizePx - BOTTOM_SAFE_DP * dp).toInt().coerceAtLeast(minY)
                         params.x = (startX + dx.toInt()).coerceIn(0, (curW - orbSizePx).coerceAtLeast(0))
                         params.y = (startY + dy.toInt()).coerceIn(minY, maxY)
+                        lastOrbY = params.y
+                        orbOnRightEdge = (params.x + orbSizePx / 2) >= curW / 2
                         safeUpdateView(view, params)
                         repositionSubtitleNextToOrb()
                     }
@@ -521,7 +551,13 @@ class FloatingAssistantService : Service(), OverlayController {
         val marginPx = (EDGE_MARGIN_DP * dp).toInt()
         val orbSize = params.width
         val centerX = params.x + orbSize / 2
-        val targetX = if (centerX < screenW / 2) marginPx else (screenW - orbSize - marginPx).coerceAtLeast(0)
+        orbOnRightEdge = centerX >= screenW / 2
+        lastOrbY = params.y
+        val targetX = if (orbOnRightEdge) {
+            (screenW - orbSize - marginPx).coerceAtLeast(0)
+        } else {
+            marginPx
+        }
 
         orbSnapAnimator?.cancel()
         orbSnapAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
@@ -536,11 +572,165 @@ class FloatingAssistantService : Service(), OverlayController {
         }
     }
 
-    // --- Subtitle / Status Pill ---
+    // --- Minimize Edge-Docked Mini Handle ---
+
+    private fun applyMinimizedState(minimized: Boolean) {
+        if (isMinimized == minimized && (minimized == isMiniHandleAttached || !minimized == isOrbAttached)) {
+            return
+        }
+        isMinimized = minimized
+        if (!OverlayBridge.isOverlayVisible.value && !isOrbAttached && !isMiniHandleAttached) {
+            return
+        }
+        if (minimized) {
+            hideSubtitleView()
+            hideCommandBar()
+            detachOrbOnly()
+            attachMiniHandleIfNeeded()
+        } else {
+            detachMiniHandle()
+            attachOrbIfNeeded()
+            updateSubtitleView(OverlayBridge.subtitle.value)
+        }
+    }
+
+    private fun detachOrbOnly() {
+        orbSnapAnimator?.cancel()
+        orbSnapAnimator = null
+        val view = orbView ?: return
+        if (isOrbAttached) {
+            runCatching { windowManager.removeView(view) }
+            isOrbAttached = false
+        }
+        orbView = null
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachMiniHandleIfNeeded() {
+        if (isMiniHandleAttached && miniHandleView != null) return
+        if (!canDrawOverlays(this)) return
+
+        val handleW = (16f * dp).toInt()
+        val handleH = (60f * dp).toInt()
+        val (screenW, screenH) = screenBounds()
+
+        val handle = LinearLayout(this).apply {
+            gravity = Gravity.CENTER
+            contentDescription = "Expand Ansu AI"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                val r = 10f * dp
+                cornerRadii = if (orbOnRightEdge) {
+                    floatArrayOf(r, r, 0f, 0f, 0f, 0f, r, r)
+                } else {
+                    floatArrayOf(0f, 0f, r, r, r, r, 0f, 0f)
+                }
+                setColor(Color.argb(220, 14, 22, 42))
+                setStroke((1.2f * dp).toInt(), Color.argb(185, 0, 229, 255))
+            }
+            elevation = 8f * dp
+            val bar = View(this@FloatingAssistantService).apply {
+                layoutParams = LinearLayout.LayoutParams((3f * dp).toInt(), (28f * dp).toInt())
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = 2f * dp
+                    setColor(Color.parseColor("#22D3EE"))
+                }
+            }
+            addView(bar)
+        }
+
+        val minY = (TOP_SAFE_DP * dp).toInt()
+        val maxY = (screenH - handleH - BOTTOM_SAFE_DP * dp).toInt().coerceAtLeast(minY)
+        val initialY = (if (lastOrbY >= 0) lastOrbY else (screenH * 0.38f).toInt()).coerceIn(minY, maxY)
+
+        val params = WindowManager.LayoutParams(
+            handleW,
+            handleH,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            x = if (orbOnRightEdge) (screenW - handleW).coerceAtLeast(0) else 0
+            y = initialY
+        }
+
+        var downY = 0f
+        var startY = 0
+        var dragged = false
+        val threshold = 8f * dp
+        handle.setOnTouchListener { v, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downY = event.rawY
+                    startY = params.y
+                    dragged = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dy = event.rawY - downY
+                    if (!dragged && abs(dy) > threshold) dragged = true
+                    if (dragged) {
+                        val (_, curH) = screenBounds()
+                        val hi = (curH - handleH - BOTTOM_SAFE_DP * dp).toInt().coerceAtLeast(minY)
+                        params.y = (startY + dy.toInt()).coerceIn(minY, hi)
+                        lastOrbY = params.y
+                        safeUpdateView(v, params)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP -> {
+                    if (!dragged) {
+                        v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                        setMinimized(false)
+                    }
+                    true
+                }
+                else -> false
+            }
+        }
+
+        runCatching {
+            windowManager.addView(handle, params)
+            miniHandleView = handle
+            miniHandleParams = params
+            isMiniHandleAttached = true
+        }
+    }
+
+    private fun detachMiniHandle() {
+        val view = miniHandleView ?: return
+        if (isMiniHandleAttached) {
+            runCatching { windowManager.removeView(view) }
+            isMiniHandleAttached = false
+        }
+        miniHandleView = null
+        miniHandleParams = null
+    }
+
+    // --- Subtitle / Live Action Indicator Pill ---
+
+    private fun defaultStateIndicator(state: AssistantState): String = when {
+        isPaused || state == AssistantState.PAUSED -> "Paused"
+        state == AssistantState.LISTENING -> "Listening…"
+        state == AssistantState.THINKING -> "Thinking…"
+        state == AssistantState.SPEAKING -> "Speaking…"
+        state == AssistantState.ACTING -> "Acting…"
+        state == AssistantState.AWAITING_APPROVAL -> "Approval needed"
+        state == AssistantState.ERROR -> "Needs attention"
+        else -> ""
+    }
 
     private fun updateSubtitleView(text: String?) {
-        val clean = text?.trim().orEmpty()
-        if (clean.isEmpty() || !isOrbAttached) {
+        if (isMinimized || !isOrbAttached) {
+            hideSubtitleView()
+            return
+        }
+        val state = OverlayBridge.assistantState.value
+        val clean = text?.trim().orEmpty().ifEmpty { defaultStateIndicator(state) }
+        if (clean.isEmpty()) {
             hideSubtitleView()
             return
         }
@@ -765,6 +955,16 @@ class FloatingAssistantService : Service(), OverlayController {
             if (nextPaused) annotationManager.clearAnnotations()
             notificationManager?.notify(NOTIFICATION_ID, buildNotification())
         }.also { commandPauseBtn = it }
+        val takeOverBtn = makeChipButton("Take Over", Color.argb(210, 120, 53, 15), Color.parseColor("#FDE68A")) {
+            hideCommandBar()
+            OverlayBridge.emitTakeOver()
+            OverlayBridge.showOverlayMessage("Manual control active")
+            notificationManager?.notify(NOTIFICATION_ID, buildNotification())
+        }
+        val minBtn = makeChipButton("Min", Color.argb(200, 30, 41, 59), Color.parseColor("#67E8F9")) {
+            hideCommandBar()
+            setMinimized(true)
+        }
         val clearBtn = makeChipButton("Clear", Color.argb(200, 30, 41, 59), Color.parseColor("#CBD5E1")) {
             annotationManager.clearAnnotations()
         }
@@ -783,7 +983,7 @@ class FloatingAssistantService : Service(), OverlayController {
         }
 
         // Row 2: primary controls; Row 3: secondary controls so buttons never clip on narrow screens
-        listOf(micBtn, pauseBtn, stopBtn, closeBtn).forEachIndexed { idx, btn ->
+        listOf(micBtn, pauseBtn, takeOverBtn, minBtn).forEachIndexed { idx, btn ->
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -803,7 +1003,7 @@ class FloatingAssistantService : Service(), OverlayController {
                 topMargin = (6 * dp).toInt()
             }
         }
-        listOf(clearBtn, appBtn).forEachIndexed { idx, btn ->
+        listOf(clearBtn, appBtn, stopBtn, closeBtn).forEachIndexed { idx, btn ->
             val lp = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -1003,7 +1203,7 @@ class FloatingAssistantService : Service(), OverlayController {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
             gravity = Gravity.CENTER
-            val pH = (14 * dp).toInt()
+            val pH = (10 * dp).toInt()
             val pV = (8 * dp).toInt()
             setPadding(pH, pV, pH, pV)
             background = GradientDrawable().apply {
@@ -1033,13 +1233,8 @@ class FloatingAssistantService : Service(), OverlayController {
         hideCommandBar()
         hideApprovalOverlay()
         hideSubtitleView()
-        orbView?.let { view ->
-            if (isOrbAttached) {
-                runCatching { windowManager.removeView(view) }
-                isOrbAttached = false
-            }
-        }
-        orbView = null
+        detachMiniHandle()
+        detachOrbOnly()
     }
 
     private fun safeUpdateView(view: View, params: WindowManager.LayoutParams) {

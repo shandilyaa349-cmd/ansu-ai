@@ -672,7 +672,33 @@ class PhoneToolsExecutor(private val context: Context) : PhoneExecutor {
             "termux" to listOf(TERMUX_PACKAGE),
             "telegram" to listOf("org.telegram.messenger"),
             "instagram" to listOf("com.instagram.android"),
-            "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui")
+            "files" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
+            // Hindi / Devanagari aliases
+            "यूट्यूब" to listOf("com.google.android.youtube"),
+            "व्हाट्सऐप" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "व्हाट्सएप" to listOf("com.whatsapp", "com.whatsapp.w4b"),
+            "क्रोम" to listOf("com.android.chrome"),
+            "सेटिंग्स" to listOf("com.android.settings"),
+            "सेटिंग" to listOf("com.android.settings"),
+            "कैमरा" to listOf("com.android.camera", "com.android.camera2", "com.google.android.GoogleCamera"),
+            "मैप्स" to listOf("com.google.android.apps.maps"),
+            "कैलकुलेटर" to listOf("com.google.android.calculator", "com.android.calculator2"),
+            "घड़ी" to listOf("com.google.android.deskclock", "com.android.deskclock"),
+            "अलार्म" to listOf("com.google.android.deskclock", "com.android.deskclock"),
+            "फ़ोन" to listOf("com.google.android.dialer", "com.android.dialer"),
+            "फोन" to listOf("com.google.android.dialer", "com.android.dialer"),
+            "मैसेज" to listOf("com.google.android.apps.messaging", "com.android.mms"),
+            "जीमेल" to listOf("com.google.android.gm"),
+            "फोटो" to listOf("com.google.android.apps.photos"),
+            "फ़ोटो" to listOf("com.google.android.apps.photos"),
+            "कैलेंडर" to listOf("com.google.android.calendar"),
+            "कॉन्टैक्ट्स" to listOf("com.google.android.contacts", "com.android.contacts"),
+            "प्ले स्टोर" to listOf("com.android.vending"),
+            "स्पॉटिफाई" to listOf("com.spotify.music"),
+            "टेलीग्राम" to listOf("org.telegram.messenger"),
+            "इंस्टाग्राम" to listOf("com.instagram.android"),
+            "फ़ाइलें" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
+            "फाइलें" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui")
         )
     }
 }

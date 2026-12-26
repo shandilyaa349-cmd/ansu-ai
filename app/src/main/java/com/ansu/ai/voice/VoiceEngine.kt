@@ -11,6 +11,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import androidx.core.content.ContextCompat
+import com.ansu.ai.core.model.AssistantLanguage
 import com.ansu.ai.core.model.VoiceController
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -63,6 +64,14 @@ class VoiceEngine(private val context: Context) : VoiceController {
     private var defaultSpeechRate: Float = 1.0f
 
     @Volatile
+    private var activeLanguage: AssistantLanguage = AssistantLanguage.AUTO_HINGLISH
+
+    @Volatile
+    private var languageFallbackAttempted: Boolean = false
+
+    private var lastTtsLocaleTag: String? = null
+
+    @Volatile
     private var isReleased: Boolean = false
 
     private var speechRecognizer: SpeechRecognizer? = null
@@ -91,6 +100,17 @@ class VoiceEngine(private val context: Context) : VoiceController {
 
     init {
         initTts()
+    }
+
+    override fun setLanguage(language: AssistantLanguage) {
+        activeLanguage = language
+        languageFallbackAttempted = false
+        lastTtsLocaleTag = null
+        mainScope.launch {
+            if (!isReleased && ttsReady) {
+                textToSpeech?.let { configureTtsLanguage(it) }
+            }
+        }
     }
 
     fun setAutoListen(enabled: Boolean) {
@@ -148,6 +168,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
 
             // Barge-in: immediately interrupt active TTS, unpause, and cancel stale retries/sessions.
             isPaused = false
+            languageFallbackAttempted = false
             stopSpeakingInternal(resumeAutoListen = false)
             retryJob?.cancel()
             retryJob = null
@@ -298,7 +319,33 @@ class VoiceEngine(private val context: Context) : VoiceController {
                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
             )
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            if (languageFallbackAttempted) {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag())
+            } else {
+                when (activeLanguage) {
+                    AssistantLanguage.HINDI_IN -> {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "hi-IN")
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "hi-IN")
+                    }
+                    AssistantLanguage.ENGLISH_IN -> {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
+                    }
+                    AssistantLanguage.ENGLISH_US -> {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-US")
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-US")
+                    }
+                    AssistantLanguage.AUTO_HINGLISH -> {
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE, "en-IN")
+                        putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, "en-IN")
+                        putStringArrayListExtra(
+                            EXTRA_ADDITIONAL_LANGUAGES_KEY,
+                            arrayListOf("hi-IN", "en-IN", "en-US")
+                        )
+                        putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
+                    }
+                }
+            }
             putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 3)
             putExtra(RecognizerIntent.EXTRA_CALLING_PACKAGE, appContext.packageName)
@@ -386,6 +433,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
 
             if (transcript.isNotEmpty()) {
                 consecutiveErrors = 0
+                languageFallbackAttempted = false
                 _partialTranscript.value = transcript
                 activeOnResult?.invoke(transcript)
                 // If auto-listen is on and TTS hasn't taken over, schedule next capture gently.
@@ -415,6 +463,22 @@ class VoiceEngine(private val context: Context) : VoiceController {
     private fun handleRecognitionError(errorCode: Int, detail: String?) {
         if (userStoppedListening || isReleased || isPaused) return
 
+        val isLanguageError = errorCode == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+            errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+
+        if (isLanguageError && !languageFallbackAttempted) {
+            languageFallbackAttempted = true
+            destroyRecognizer()
+            retryJob?.cancel()
+            retryJob = mainScope.launch {
+                delay(250L)
+                if (!isReleased && !isPaused && !userStoppedListening && !_isSpeaking.value) {
+                    beginRecognizerSession()
+                }
+            }
+            return
+        }
+
         val isSoftTimeout = errorCode == SpeechRecognizer.ERROR_NO_MATCH ||
             errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT
 
@@ -427,8 +491,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
 
         val isFatal = errorCode == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
             errorCode == SpeechRecognizer.ERROR_AUDIO ||
-            errorCode == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
-            errorCode == SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE
+            isLanguageError
 
         if (isTransientBusy) {
             destroyRecognizer()
@@ -513,11 +576,37 @@ class VoiceEngine(private val context: Context) : VoiceController {
     }
 
     private fun configureTtsLanguage(engine: TextToSpeech) {
-        val preferred = Locale.getDefault()
-        val result = runCatching { engine.setLanguage(preferred) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-        if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            runCatching { engine.setLanguage(Locale.US) }
+        val preferred = Locale.forLanguageTag(activeLanguage.ttsLocale)
+        applyTtsLocale(engine, preferred)
+    }
+
+    private fun detectChunkLocale(chunk: String): Locale {
+        val hasDevanagari = chunk.any { it in '\u0900'..'\u097F' }
+        return if (hasDevanagari) {
+            Locale.forLanguageTag("hi-IN")
+        } else {
+            Locale.forLanguageTag(activeLanguage.ttsLocale)
         }
+    }
+
+    private fun applyTtsLocale(engine: TextToSpeech, desired: Locale) {
+        val tag = desired.toLanguageTag()
+        if (lastTtsLocaleTag == tag) return
+
+        val fallbacks = listOf(
+            desired,
+            Locale.forLanguageTag("en-IN"),
+            Locale.US
+        ).distinctBy { it.toLanguageTag() }
+
+        for (candidate in fallbacks) {
+            val result = runCatching { engine.setLanguage(candidate) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
+            if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
+                lastTtsLocaleTag = tag
+                return
+            }
+        }
+        lastTtsLocaleTag = tag
     }
 
     private fun flushPreInitQueue() {
@@ -560,6 +649,9 @@ class VoiceEngine(private val context: Context) : VoiceController {
             } else {
                 TextToSpeech.QUEUE_ADD
             }
+
+            // Switch voice cleanly between Hindi (Devanagari) and English/Hinglish per chunk.
+            applyTtsLocale(engine, detectChunkLocale(chunk))
 
             activeUtteranceIds.add(utteranceId)
             if (isLast && onDone != null) {
@@ -718,5 +810,7 @@ class VoiceEngine(private val context: Context) : VoiceController {
     companion object {
         private const val MAX_AUTO_LISTEN_RETRIES = 6
         private const val MAX_BACKOFF_MS = 8000L
+        private const val EXTRA_ADDITIONAL_LANGUAGES_KEY =
+            "android.speech.extra.EXTRA_ADDITIONAL_LANGUAGES"
     }
 }

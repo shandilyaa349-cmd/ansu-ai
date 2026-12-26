@@ -85,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ansu.ai.core.model.CreatedDocumentInfo
 import com.ansu.ai.core.model.WorkspaceFileInfo
 import com.ansu.ai.di.AppContainer
 import com.ansu.ai.studio.CodeTemplates
@@ -118,6 +119,7 @@ fun StudioScreen(
     var showNewFileDialog by remember { mutableStateOf(false) }
     var showDeleteProjectConfirm by remember { mutableStateOf(false) }
     var showWorkspaceDialog by remember { mutableStateOf(false) }
+    var showDocumentsDialog by remember { mutableStateOf(false) }
     var termuxDialogCommand by remember { mutableStateOf<String?>(null) }
 
     var previewHtml by remember { mutableStateOf("") }
@@ -177,6 +179,12 @@ fun StudioScreen(
                         Text("Code Studio", style = MaterialTheme.typography.titleLarge)
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        IconButton(
+                            onClick = { showDocumentsDialog = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(Icons.Rounded.Description, contentDescription = "Office documents", tint = Color(0xFF818CF8), modifier = Modifier.size(19.dp))
+                        }
                         IconButton(
                             onClick = { showWorkspaceDialog = true },
                             modifier = Modifier.size(36.dp)
@@ -796,6 +804,224 @@ fun StudioScreen(
         WorkspaceFilesDialog(
             container = container,
             onDismiss = { showWorkspaceDialog = false }
+        )
+    }
+
+    if (showDocumentsDialog) {
+        DocumentsDialog(
+            container = container,
+            onDismiss = { showDocumentsDialog = false }
+        )
+    }
+}
+
+@Composable
+private fun DocumentsDialog(
+    container: AppContainer,
+    onDismiss: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var docs by remember { mutableStateOf<List<CreatedDocumentInfo>>(emptyList()) }
+    var docTitle by remember { mutableStateOf("Ansu Summary") }
+    var docBody by remember { mutableStateOf("# Overview\n- Key goal completed\n- Next steps ready") }
+    var format by remember { mutableStateOf("docx") }
+    var pendingDelete by remember { mutableStateOf<CreatedDocumentInfo?>(null) }
+
+    val formats = listOf("docx", "pdf", "xlsx", "csv", "pptx", "md")
+    val refresh: () -> Unit = {
+        scope.launch {
+            docs = runCatching { container.documentStudioEngine.listDocuments() }.getOrDefault(emptyList())
+        }
+    }
+
+    LaunchedEffect(Unit) { refresh() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = AnsuColors.ObsidianElevated,
+        title = {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Rounded.Description, contentDescription = null, tint = Color(0xFF818CF8), modifier = Modifier.size(20.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Office Documents Studio")
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = docTitle,
+                    onValueChange = { docTitle = it },
+                    label = { Text("Title") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    formats.forEach { fmt ->
+                        val selected = format == fmt
+                        FilterChip(
+                            selected = selected,
+                            onClick = { format = fmt },
+                            label = { Text(fmt.uppercase(), style = MaterialTheme.typography.labelSmall) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = Color(0xFF312E81),
+                                selectedLabelColor = Color(0xFFC7D2FE),
+                                containerColor = AnsuColors.ObsidianBg
+                            )
+                        )
+                    }
+                }
+                OutlinedTextField(
+                    value = docBody,
+                    onValueChange = { docBody = it },
+                    label = {
+                        Text(
+                            when (format) {
+                                "xlsx", "csv" -> "CSV rows (first row = headers)"
+                                "pptx" -> "Slides (one bullet per line)"
+                                else -> "Content (supports # headings & - bullets)"
+                            }
+                        )
+                    },
+                    minLines = 3,
+                    maxLines = 5,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Button(
+                    onClick = {
+                        val title = docTitle.trim().ifBlank { "Ansu Document" }
+                        scope.launch {
+                            val res = when (format) {
+                                "xlsx", "csv" -> {
+                                    val lines = docBody.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                                    val parsed = lines.map { line -> line.split(",").map { it.trim() } }
+                                    val headers = parsed.firstOrNull().orEmpty().ifEmpty { listOf("Item", "Value") }
+                                    val rows = if (parsed.size > 1) parsed.drop(1) else listOf(listOf("Sample", "100"))
+                                    container.documentStudioEngine.createSpreadsheet(title, headers, rows, format)
+                                }
+                                "pptx" -> {
+                                    val bullets = docBody.lines().map { it.trim().removePrefix("-").removePrefix("*").trim() }.filter { it.isNotEmpty() }
+                                    val slides = listOf(
+                                        title to bullets.take(5).ifEmpty { listOf("Created offline by Ansu AI") },
+                                        "Next Steps" to listOf("Review & refine", "Export or share directly")
+                                    )
+                                    container.documentStudioEngine.createPresentation(title, slides)
+                                }
+                                else -> container.documentStudioEngine.createDocument(title, docBody, format)
+                            }
+                            container.notifyUser(if (res.success) "Created ${format.uppercase()}!" else res.error ?: "Creation failed")
+                            refresh()
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF818CF8), contentColor = Color(0xFF0A0D18))
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Create ${format.uppercase()}")
+                }
+
+                HorizontalDivider(color = AnsuColors.SubtleBorder)
+                Text("Saved Documents (${docs.size})", style = MaterialTheme.typography.labelLarge)
+                if (docs.isEmpty()) {
+                    Text("No generated documents yet.", style = MaterialTheme.typography.bodySmall)
+                } else {
+                    docs.forEach { doc ->
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = AnsuColors.ObsidianSurface,
+                            border = BorderStroke(1.dp, AnsuColors.SubtleBorder),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                StatusPill(text = doc.format.uppercase(), accent = Color(0xFF818CF8))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(doc.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                    Text("${doc.sizeBytes} bytes", style = MaterialTheme.typography.bodySmall)
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val res = container.documentStudioEngine.saveToDownloads(doc.path)
+                                            container.notifyUser(if (res.success) "Saved to Downloads/AnsuAI" else res.error ?: "Export failed")
+                                        }
+                                    },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Download, contentDescription = "Save to Downloads", tint = AnsuColors.ElectricCyan, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        scope.launch {
+                                            val intent = container.documentStudioEngine.createShareIntent(doc.path)
+                                            if (intent != null) {
+                                                runCatching { context.startActivity(Intent.createChooser(intent, "Share ${doc.name}")) }
+                                            } else {
+                                                container.notifyUser("Could not share document.")
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "Share document", tint = AnsuColors.TextPrimary, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = { pendingDelete = doc },
+                                    modifier = Modifier.size(30.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Delete document", tint = AnsuColors.SignalRose.copy(alpha = 0.85f), modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = refresh) { Text("Refresh", color = AnsuColors.ElectricCyan) }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("Close") }
+        }
+    )
+
+    pendingDelete?.let { doc ->
+        AlertDialog(
+            onDismissRequest = { pendingDelete = null },
+            containerColor = AnsuColors.ObsidianElevated,
+            title = { Text("Delete '${doc.name}'?") },
+            text = { Text("This document will be permanently deleted from your device.") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingDelete = null
+                        scope.launch {
+                            val res = container.documentStudioEngine.deleteDocument(doc.path)
+                            container.notifyUser(if (res.success) "Deleted ${doc.name}" else res.error ?: "Delete failed")
+                            refresh()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = AnsuColors.SignalRose, contentColor = Color.White)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDelete = null }) { Text("Cancel") }
+            }
         )
     }
 }

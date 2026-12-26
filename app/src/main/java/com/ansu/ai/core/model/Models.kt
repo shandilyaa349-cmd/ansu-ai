@@ -75,6 +75,18 @@ enum class ProviderType(
 }
 
 @Serializable
+enum class AssistantLanguage(
+    val displayName: String,
+    val speechLocale: String,
+    val ttsLocale: String
+) {
+    AUTO_HINGLISH("Auto (EN / HI / Hinglish)", "en-IN", "en-IN"),
+    ENGLISH_IN("English (India)", "en-IN", "en-IN"),
+    HINDI_IN("हिन्दी (Hindi)", "hi-IN", "hi-IN"),
+    ENGLISH_US("English (US)", "en-US", "en-US")
+}
+
+@Serializable
 data class AiSettings(
     val provider: ProviderType = ProviderType.LOCAL_OFFLINE,
     val apiKey: String = "",
@@ -92,7 +104,9 @@ data class AiSettings(
     val screenWatchIntervalMs: Long = 1200L,
     val annotationTextColor: String = "#E6FBFF",
     val annotationBgColor: String = "#E60F1420",
-    val annotationAccentColor: String = "#00E5FF"
+    val annotationAccentColor: String = "#00E5FF",
+    val language: AssistantLanguage = AssistantLanguage.AUTO_HINGLISH,
+    val manualTakeoverAutoPause: Boolean = true
 ) {
     companion object {
         const val DEFAULT_SYSTEM_PERSONA =
@@ -173,6 +187,7 @@ enum class AgentRole {
     MEMORY,
     PHONE,
     FILES,
+    DOCS,
     SAFETY
 }
 
@@ -350,6 +365,22 @@ data class WorkspaceFileInfo(
     val isDirectory: Boolean,
     val sizeBytes: Long,
     val modifiedMs: Long
+)
+
+@Serializable
+data class CreatedDocumentInfo(
+    val path: String,
+    val name: String,
+    val format: String,
+    val sizeBytes: Long,
+    val modifiedMs: Long
+)
+
+@Serializable
+data class ResearchResult(
+    val title: String,
+    val url: String,
+    val snippet: String
 )
 
 @Serializable

@@ -159,6 +159,7 @@ fun roleColor(role: AgentRole): Color = when (role) {
     AgentRole.MEMORY -> Color(0xFFE879F9)
     AgentRole.PHONE -> Color(0xFF60A5FA)
     AgentRole.FILES -> Color(0xFF2DD4BF)
+    AgentRole.DOCS -> Color(0xFF818CF8)
     AgentRole.SAFETY -> AnsuColors.SignalAmber
 }
 

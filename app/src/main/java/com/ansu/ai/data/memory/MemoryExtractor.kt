@@ -27,21 +27,27 @@ object MemoryExtractor {
     private const val RECENCY_HALF_LIFE_DAYS = 14.0
     private const val BOOST_PINNED = 0.35
 
-    private val NON_ALPHANUMERIC_REGEX = Regex("[^\\p{L}\\p{N}]+")
+    private val NON_ALPHANUMERIC_REGEX = Regex("[^\\p{L}\\p{M}\\p{N}]+")
     private val WHITESPACE_REGEX = Regex("\\s+")
-    private val TRAILING_PUNCT_REGEX = Regex("[.!?,;:\\s\"']+$")
+    private val TRAILING_PUNCT_REGEX = Regex("[.!?,;:।॥\\s\"']+$")
     private val LEADING_FILLER_REGEX = Regex(
-        """^(?:(?:hey|hi|ok|okay)\s+(?:ansu[,!]?\s+)?|ansu[,!]?\s+|please\s+|also[,!]?\s+|btw[,!]?\s+|by\s+the\s+way[,!]?\s+|actually[,!]?\s+|just\s+so\s+you\s+know[,!]?\s+|fyi[,!]?\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|would\s+you\s+(?:please\s+)?|will\s+you\s+(?:please\s+)?)+""",
+        """^(?:(?:hey|hi|ok|okay)\s+(?:ansu[,!]?\s+)?|ansu[,!]?\s+|(?:are|sun[oa]?)\s+ansu[,!]?\s+|अरे\s+अंशु[,!]?\s+|अंशु[,!]?\s+|please\s+|kripaya\s+|कृपया\s+|also[,!]?\s+|aur[,!]?\s+|और[,!]?\s+|btw[,!]?\s+|by\s+the\s+way[,!]?\s+|actually[,!]?\s+|just\s+so\s+you\s+know[,!]?\s+|fyi[,!]?\s+|can\s+you\s+(?:please\s+)?|could\s+you\s+(?:please\s+)?|would\s+you\s+(?:please\s+)?|will\s+you\s+(?:please\s+)?)+""",
         RegexOption.IGNORE_CASE
     )
     private val CLAUSE_SPLIT_REGEX = Regex(
-        """(?<=[.!?;\n])\s+|\n+|,\s+and\s+(?=(?:i(?:'m|\s+am|\s+prefer|\s+live|\s+work|\s+speak|\s+like|\s+love|\s+dislike|\s+hate)\b|my\b|call\s+me\b|remember\b|don't\s+forget\b|dont\s+forget\b|do\s+not\s+forget\b|note\s+that\b|keep\s+in\s+mind\b))""",
+        """(?<=[.!?;\n।॥])\s+|\n+|,\s+(?:and|aur|और)\s+(?=(?:i(?:'m|\s+am|\s+prefer|\s+live|\s+work|\s+speak|\s+like|\s+love|\s+dislike|\s+hate)\b|my\b|call\s+me\b|remember\b|don't\s+forget\b|dont\s+forget\b|do\s+not\s+forget\b|note\s+that\b|keep\s+in\s+mind\b|main?\b|mera\b|meri\b|mujhe\b|yaad\b|bhool(?:na|o|iye)\b|मैं|मेरा|मेरी|मुझे|याद|भूलना))""",
         RegexOption.IGNORE_CASE
     )
 
     private val IGNORED_CALL_ME_VALUES = setOf(
         "back", "later", "tomorrow", "tonight", "soon", "now", "when", "if",
-        "at", "on", "in", "maybe", "here", "there", "please", "again", "next"
+        "at", "on", "in", "maybe", "here", "there", "please", "again", "next",
+        "wapas", "baad", "kal", "abhi", "वापस", "बाद", "कल", "अभी"
+    )
+
+    private val INTERROGATIVE_VALUES = setOf(
+        "kya", "kon", "kaun", "kahan", "kaha", "kidhar", "kaise", "kyun", "kab",
+        "क्या", "कौन", "कहाँ", "कहा", "किधर", "कैसे", "क्यों", "कब"
     )
 
     private val STOPWORDS = setOf(
@@ -53,7 +59,13 @@ object MemoryExtractor {
         "there", "these", "they", "this", "to", "too", "up", "us", "very", "was",
         "we", "were", "what", "when", "where", "which", "who", "will", "with",
         "would", "you", "your", "user", "users", "remember", "forget", "note",
-        "please", "ansu", "hey", "ok", "okay", "also", "keep", "mind"
+        "please", "ansu", "hey", "ok", "okay", "also", "keep", "mind",
+        "hai", "hun", "hoon", "hu", "mein", "me", "ki", "ka", "ke", "ko", "se",
+        "main", "mera", "meri", "mere", "mujhe", "yaad", "rakho", "rakhna",
+        "bhoolna", "mat", "bahut", "aur",
+        "है", "हूँ", "हूं", "में", "कि", "का", "की", "के", "को", "से",
+        "मैं", "मेरा", "मेरी", "मेरे", "मुझे", "याद", "रखो", "रखना",
+        "भूलना", "मत", "बहुत", "और"
     )
 
     private data class ExtractionRule(
@@ -189,6 +201,111 @@ object MemoryExtractor {
             regex = Regex("""^my\s+birthday\s+is\s+(.+)$""", RegexOption.IGNORE_CASE),
             defaultCategory = "identity",
             formatContent = { "User's birthday is ${cleanValue(it.groupValues[1])}" }
+        ),
+        // --- Hinglish & Devanagari Hindi rules ---
+        ExtractionRule(
+            regex = Regex("""^(?:yaad\s+rakh(?:o|na|iye)|yaad\s+rahe)\s+(?:ki\s+)?(.+)$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "general",
+            inferCategory = true,
+            isExplicitDirective = true,
+            formatContent = { cleanValue(it.groupValues[1]) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^(?:bhool(?:na|o|iye)\s+mat|mat\s+bhool(?:na|o|iye))\s+(?:ki\s+)?(.+)$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "reminder",
+            inferCategory = true,
+            isExplicitDirective = true,
+            formatContent = { cleanValue(it.groupValues[1]) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^याद\s+(?:रखो|रखना|रखिए|रहे)\s*(?:कि\s+)?(.+)$"""),
+            defaultCategory = "general",
+            inferCategory = true,
+            isExplicitDirective = true,
+            formatContent = { cleanValue(it.groupValues[1]) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^(?:भूलना\s+मत|मत\s+भूलना)\s*(?:कि\s+)?(.+)$"""),
+            defaultCategory = "reminder",
+            inferCategory = true,
+            isExplicitDirective = true,
+            formatContent = { cleanValue(it.groupValues[1]) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^mera\s+naam\s+(.+?)\s+hai$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "identity",
+            formatContent = { "User's name is ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^मेरा\s+नाम\s+(.+?)\s+है$"""),
+            defaultCategory = "identity",
+            formatContent = { "User's name is ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^mujhe\s+(.+?)\s+(?:keh\s*kar\s+)?(?:bulao|bulana|bulaiye|kaho)$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "identity",
+            formatContent = { "User prefers to be called ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { raw ->
+                val firstWord = raw.lowercase(Locale.ROOT).split(WHITESPACE_REGEX).firstOrNull().orEmpty()
+                firstWord.isNotBlank() && firstWord !in IGNORED_CALL_ME_VALUES && firstWord !in INTERROGATIVE_VALUES
+            }
+        ),
+        ExtractionRule(
+            regex = Regex("""^मुझे\s+(.+?)\s+(?:कहकर\s+)?(?:बुलाओ|बुलाना|बुलाइए|कहो)$"""),
+            defaultCategory = "identity",
+            formatContent = { "User prefers to be called ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { raw ->
+                val firstWord = raw.split(WHITESPACE_REGEX).firstOrNull().orEmpty()
+                firstWord.isNotBlank() && firstWord !in IGNORED_CALL_ME_VALUES && firstWord !in INTERROGATIVE_VALUES
+            }
+        ),
+        ExtractionRule(
+            regex = Regex("""^mera\s+favou?rite\s+([\p{L}\p{M}\p{N}-]{2,30})\s+(.+?)\s+hai$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "preference",
+            formatContent = {
+                val subject = cleanValue(it.groupValues[1])
+                val value = cleanValue(it.groupValues[2])
+                "User's favorite $subject is $value"
+            },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^mujhe\s+(.+?)\s+pasand\s+nahi(?:\s+hai)?$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "preference",
+            formatContent = { "User dislikes ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^mujhe\s+(.+?)\s+(?:bahut\s+)?pasand\s+hai$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "preference",
+            formatContent = { "User likes ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^मुझे\s+(.+?)\s+पसंद\s+नहीं(?:\s+है)?$"""),
+            defaultCategory = "preference",
+            formatContent = { "User dislikes ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^मुझे\s+(.+?)\s+(?:बहुत\s+)?पसंद\s+है$"""),
+            defaultCategory = "preference",
+            formatContent = { "User likes ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^main?\s+(.+?)\s+mei?n?\s+(?:rehta|rehti|rahta|rahti)\s+(?:hu|hun|hoon)$""", RegexOption.IGNORE_CASE),
+            defaultCategory = "location",
+            formatContent = { "User lives in ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
+        ),
+        ExtractionRule(
+            regex = Regex("""^मैं\s+(.+?)\s+में\s+(?:रहता|रहती)\s+(?:हूँ|हूं)$"""),
+            defaultCategory = "location",
+            formatContent = { "User lives in ${cleanValue(it.groupValues[1])}" },
+            extraValidator = { !isInterrogative(it) }
         )
     )
 
@@ -396,14 +513,39 @@ object MemoryExtractor {
             .trim('"', '\'', ' ', '\t')
     }
 
+    private fun isInterrogative(value: String): Boolean {
+        val tokens = value.trim().lowercase(Locale.ROOT).split(WHITESPACE_REGEX)
+        return tokens.size == 1 && tokens.first() in INTERROGATIVE_VALUES
+    }
+
     private fun inferCategory(content: String, fallback: String): String {
         val lower = content.lowercase(Locale.ROOT)
         return when {
-            containsAny(lower, "allergic", "allergy", "asthma", "diabetes", "medication", "doctor", "vegetarian", "vegan") -> "health"
-            containsAny(lower, "prefer", "favorite", "favourite", "like ", "love ", "hate ", "dislike", "dark mode", "light mode") -> "preference"
-            containsAny(lower, "live in", "lives in", "based in", "located in", "moved to", "from ") -> "location"
-            containsAny(lower, "name is", "call me", "birthday", "born ", "work as", "work at", "timezone", "time zone", "email", "speak ") -> "identity"
-            containsAny(lower, "deadline", "meeting", "flight", "appointment", "expires", "expiry", "due ", "tomorrow", "schedule", "remind") -> "reminder"
+            containsAny(
+                lower,
+                "allergic", "allergy", "asthma", "diabetes", "medication", "doctor", "vegetarian", "vegan",
+                "shakahari", "शाकाहारी", "एलर्जी", "दवा"
+            ) -> "health"
+            containsAny(
+                lower,
+                "prefer", "favorite", "favourite", "like ", "love ", "hate ", "dislike", "dark mode", "light mode",
+                "pasand", "पसंद", "नापसंद"
+            ) -> "preference"
+            containsAny(
+                lower,
+                "live in", "lives in", "based in", "located in", "moved to", "from ",
+                "rehta", "rehti", "rahta", "rahti", "mein reht", "रहता", "रहती", "में रहता", "में रहती"
+            ) -> "location"
+            containsAny(
+                lower,
+                "name is", "call me", "birthday", "born ", "work as", "work at", "timezone", "time zone", "email", "speak ",
+                "mera naam", "मेरा नाम", "bulao", "बुलाओ", "janamdin", "जन्मदिन", "kaam karta", "kaam karti"
+            ) -> "identity"
+            containsAny(
+                lower,
+                "deadline", "meeting", "flight", "appointment", "expires", "expiry", "due ", "tomorrow", "schedule", "remind",
+                "kal ", "कल ", "yaad", "bhool", "याद", "भूल", "बजे", "मीटिंग"
+            ) -> "reminder"
             else -> fallback
         }
     }

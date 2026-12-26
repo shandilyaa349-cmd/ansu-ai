@@ -65,15 +65,17 @@ class CodeStudioEngine(
     val consoleLogs: StateFlow<List<String>> = _consoleLogs.asStateFlow()
 
     /**
-     * Optional WebView JavascriptInterface bridge matching `window.AnsuConsoleBridge`
+     * Concrete WebView JavascriptInterface bridge matching `window.AnsuConsoleBridge`
      * expected by [HtmlPreviewBundler.CONSOLE_BRIDGE_SCRIPT].
      */
-    val consoleJsBridge: Any = object {
+    inner class ConsoleJsBridge {
         @JavascriptInterface
         fun postMessage(level: String, message: String) {
             appendConsoleLog("[${level.uppercase()}] $message")
         }
     }
+
+    val consoleJsBridge: ConsoleJsBridge = ConsoleJsBridge()
 
     fun appendConsoleLog(entry: String) {
         _consoleLogs.update { current ->

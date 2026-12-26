@@ -148,6 +148,21 @@ class AgentOrchestrator(
         }
     }
 
+    /**
+     * Triggered when the user manually touches/scrolls the screen or taps Take Over.
+     * Pauses execution immediately without losing task state.
+     */
+    fun manualTakeover(reason: String = "Manual takeover — paused") {
+        if (!_isRunning.value && activeRequestId.get() == null) return
+        _isPaused.value = true
+        voiceController?.stopSpeaking()
+        voiceController?.stopListening()
+        setState(AssistantState.PAUSED, reason)
+        activeRequestId.get()?.let { reqId ->
+            emitStep(reqId, AgentRole.ORCHESTRATOR, "Manual takeover", reason, StepStatus.AWAITING_APPROVAL)
+        }
+    }
+
     override fun resumeTask() {
         if (!_isPaused.value) return
         _isPaused.value = false
@@ -208,7 +223,7 @@ class AgentOrchestrator(
         val settings = settingsRepository.current()
         _isRunning.value = true
         setState(AssistantState.THINKING, "Thinking...")
-        emitStep(requestId, AgentRole.ORCHESTRATOR, "Understanding request", userText.take(100), StepStatus.RUNNING)
+        val observeStep = emitStep(requestId, AgentRole.ORCHESTRATOR, "Observe", userText.take(100), StepStatus.RUNNING)
 
         try {
             // 1. Persist user message.
@@ -242,6 +257,16 @@ class AgentOrchestrator(
             }.getOrDefault(emptyList())
 
             val snapshot = captureContextSnapshot(attachScreen, settings)
+            updateStepStatus(
+                observeStep.id,
+                StepStatus.DONE,
+                buildString {
+                    append("Recalled ${recalledMemories.size} memories")
+                    if (snapshot != null && snapshot.packageName.isNotBlank()) {
+                        append(" · App: ${snapshot.packageName}")
+                    }
+                }
+            )
 
             if (!isActive(requestId)) return
 
@@ -268,7 +293,7 @@ class AgentOrchestrator(
                 )
             )
 
-            emitStep(requestId, AgentRole.ORCHESTRATOR, "Completed", cleanReply.take(120), StepStatus.DONE)
+            emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
             _events.emit(AgentEvent.Completed(requestId, cleanReply))
 
             // 6. Optional spoken reply.
@@ -321,6 +346,14 @@ class AgentOrchestrator(
             return text
         }
 
+        emitStep(
+            requestId,
+            AgentRole.ORCHESTRATOR,
+            "Plan",
+            route.toolCalls.joinToString(" → ") { it.toolName },
+            StepStatus.DONE
+        )
+
         val activePackage = snapshot?.packageName.orEmpty()
         val outcomes = mutableListOf<String>()
         var anyFailedOrBlocked = false
@@ -336,7 +369,7 @@ class AgentOrchestrator(
                 outcomes.add(result.error ?: "Action '${call.toolName}' did not run.")
             }
             if (call.toolName in SCREEN_MUTATING_TOOLS && route.toolCalls.size > 1) {
-                delay((650L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong())
+                delay((450L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong().coerceIn(150L, 1200L))
             }
         }
 
@@ -430,6 +463,13 @@ class AgentOrchestrator(
 
             // Record assistant tool-call message in conversation history.
             val normalizedCalls = response.toolCalls.map { it.copy(requestId = requestId) }
+            emitStep(
+                requestId,
+                AgentRole.ORCHESTRATOR,
+                "Plan",
+                normalizedCalls.joinToString(" → ") { it.toolName },
+                StepStatus.DONE
+            )
             conversation.add(
                 LlmChatMessage(
                     role = "assistant",
@@ -465,7 +505,7 @@ class AgentOrchestrator(
                 val isMutatingScreen = call.toolName in SCREEN_MUTATING_TOOLS
                 var newScreenHash = previousScreenHash
                 if (isMutatingScreen) {
-                    val settleMs = (650L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong()
+                    val settleMs = (450L / settings.actionSpeed.coerceIn(0.5f, 2.0f)).toLong().coerceIn(150L, 1200L)
                     delay(settleMs)
                     awaitIfPaused(requestId)
                     if (!isActive(requestId)) return ""
@@ -751,7 +791,19 @@ class AgentOrchestrator(
     ): String = buildString {
         appendLine(settings.systemPersona.ifBlank { AiSettings.DEFAULT_SYSTEM_PERSONA })
         appendLine()
-        appendLine("You coordinate specialist roles: SCREEN (read/tap/scroll/type), PHONE (apps/alarms/flashlight/battery/comms), BROWSER (navigate/search/extract), CODER (build live web apps in Code Studio), FILES (sandboxed workspace files), MEMORY (remember/recall facts), and ORCHESTRATOR (floating annotations, cursor, speed, style & multi-step planning).")
+        val langGuidance = when (settings.language) {
+            com.ansu.ai.core.model.AssistantLanguage.AUTO_HINGLISH ->
+                "Language: Automatically match the user's language (English, Hindi/Devanagari, or Hinglish seamlessly)."
+            com.ansu.ai.core.model.AssistantLanguage.HINDI_IN ->
+                "Language: Respond in natural, clear Hindi (Devanagari) unless the user asks for English."
+            com.ansu.ai.core.model.AssistantLanguage.ENGLISH_IN ->
+                "Language: Respond in clear, natural English (India)."
+            com.ansu.ai.core.model.AssistantLanguage.ENGLISH_US ->
+                "Language: Respond in clear, natural English (US)."
+        }
+        appendLine(langGuidance)
+        appendLine("Workflow: Follow Observe → Plan → Execute → Verify on every multi-step task. Verify screen changes after mutating actions before claiming completion.")
+        appendLine("You coordinate specialist roles: SCREEN (read/tap/scroll/type), PHONE (apps/alarms/flashlight/battery/comms), BROWSER (navigate/search/extract/web_research), CODER (build live web apps in Code Studio), DOCS (create Word .docx, Excel .xlsx, PowerPoint .pptx, PDF, Markdown & HTML documents), FILES (sandboxed workspace files), MEMORY (remember/recall facts), and ORCHESTRATOR (floating annotations, cursor, minimize, speed, style & multi-step planning).")
         appendLine("Safety mode: ${settings.autonomyMode.name}. Action speed: ${"%.1f".format(settings.actionSpeed)}x. Continuous screen watch: ${settings.continuousScreenWatch}. Never ask for or enter passwords, OTPs, CVVs, or payment card numbers. If you receive a USER LIVE CORRECTION message, adapt immediately. Keep final answers concise and friendly for mobile voice playback.")
 
         if (memories.isNotEmpty()) {

@@ -49,6 +49,9 @@ object OverlayBridge {
     private val _isPaused = MutableStateFlow(false)
     val isPaused: StateFlow<Boolean> = _isPaused.asStateFlow()
 
+    private val _isMinimized = MutableStateFlow(false)
+    val isMinimized: StateFlow<Boolean> = _isMinimized.asStateFlow()
+
     private val _annotationTextColor = MutableStateFlow(DEFAULT_TEXT_COLOR)
     val annotationTextColor: StateFlow<String> = _annotationTextColor.asStateFlow()
 
@@ -81,6 +84,7 @@ object OverlayBridge {
     @Volatile var onStopRequested: (() -> Unit)? = null
     @Volatile var onOpenAppRequested: (() -> Unit)? = null
     @Volatile var onPauseToggled: ((paused: Boolean) -> Unit)? = null
+    @Volatile var onTakeOverRequested: (() -> Unit)? = null
 
     @Volatile
     private var approvalCallback: ((approved: Boolean) -> Unit)? = null
@@ -186,6 +190,14 @@ object OverlayBridge {
         _pendingApproval.value = null
     }
 
+    fun setMinimized(minimized: Boolean) {
+        _isMinimized.value = minimized
+    }
+
+    fun emitTakeOver() {
+        onTakeOverRequested?.invoke()
+    }
+
     /**
      * Convenience [OverlayController] adapter backed by [FloatingAssistantService] and [OverlayBridge].
      */
@@ -224,6 +236,10 @@ object OverlayBridge {
             override fun hideApprovalCard() {
                 hideApproval()
             }
+
+            override fun setMinimized(minimized: Boolean) {
+                this@OverlayBridge.setMinimized(minimized)
+            }
         }
     }
 
@@ -231,6 +247,7 @@ object OverlayBridge {
         _isOverlayVisible.value = visible
         if (!visible) {
             _isPaused.value = false
+            _isMinimized.value = false
         }
     }
 

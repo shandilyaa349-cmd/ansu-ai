@@ -125,8 +125,9 @@ private data class QuickAction(
 
 private val quickActions = listOf(
     QuickAction("Read screen", "Read what's on my screen right now", Icons.Rounded.Visibility, attachScreen = true),
+    QuickAction("Create Document", "Create document Project Notes", Icons.Rounded.Code),
+    QuickAction("Research Web", "Research latest Android AI tools", Icons.Rounded.Language),
     QuickAction("Build Todo App", "Create a Todo App project in Code Studio", Icons.Rounded.Code),
-    QuickAction("Search Web", "Search the web for latest Android AI tools", Icons.Rounded.Language),
     QuickAction("Battery", "Check my battery and device status", Icons.Rounded.BatteryChargingFull),
     QuickAction("Flashlight", "Turn on flashlight", Icons.Rounded.FlashlightOn),
     QuickAction("Alarm 7 AM", "Set an alarm for 7:00 AM", Icons.Rounded.Schedule)
@@ -156,6 +157,7 @@ fun AssistantScreen(
     val voiceLevel by container.voiceEngine.amplitudeFlow.collectAsState()
 
     val isOverlayVisible by OverlayBridge.isOverlayVisible.collectAsState()
+    val isOverlayMinimized by OverlayBridge.isMinimized.collectAsState()
     val isCapturing by container.screenCaptureProvider.isCapturing.collectAsState()
     val attachScreen by container.attachScreenNext.collectAsState()
     val permissionStatus by container.permissionStatus.collectAsState()
@@ -311,6 +313,42 @@ fun AssistantScreen(
                                         )
                                     )
                                 }
+                            }
+
+                            // Minimize / Expand floating character chip when overlay is running
+                            if (isOverlayVisible) {
+                                Surface(
+                                    onClick = { container.setOverlayMinimized(!isOverlayMinimized) },
+                                    shape = RoundedCornerShape(50),
+                                    color = AnsuColors.ObsidianElevated,
+                                    border = BorderStroke(1.dp, AnsuColors.SubtleBorder)
+                                ) {
+                                    Text(
+                                        text = if (isOverlayMinimized) "EXPAND" else "MINIMIZE",
+                                        style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.TextPrimary),
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+
+                            // Active language badge
+                            val langBadge = when (settings.language) {
+                                com.ansu.ai.core.model.AssistantLanguage.AUTO_HINGLISH -> "EN/HI"
+                                com.ansu.ai.core.model.AssistantLanguage.ENGLISH_IN -> "EN-IN"
+                                com.ansu.ai.core.model.AssistantLanguage.HINDI_IN -> "हिन्दी"
+                                com.ansu.ai.core.model.AssistantLanguage.ENGLISH_US -> "EN-US"
+                            }
+                            Surface(
+                                onClick = { container.selectTab(MainTab.SETTINGS) },
+                                shape = RoundedCornerShape(50),
+                                color = AnsuColors.ObsidianElevated,
+                                border = BorderStroke(1.dp, AnsuColors.SubtleBorder)
+                            ) {
+                                Text(
+                                    text = langBadge,
+                                    style = MaterialTheme.typography.labelSmall.copy(color = Color(0xFF818CF8)),
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
                             }
 
                             // Live Screen Watch pill
@@ -587,13 +625,29 @@ fun AssistantScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                container.orchestrator.manualTakeover("You took control — paused")
+                                container.notifyUser("Manual takeover — Ansu paused.")
+                            },
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
+                            border = BorderStroke(1.dp, AnsuColors.SignalAmber.copy(alpha = 0.6f))
+                        ) {
+                            Text(
+                                "Take Over",
+                                style = MaterialTheme.typography.labelSmall.copy(color = AnsuColors.SignalAmber)
+                            )
+                        }
                         OutlinedButton(
                             onClick = {
                                 if (isPaused) container.orchestrator.resumeTask()
                                 else container.orchestrator.pauseTask()
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
                             border = BorderStroke(1.dp, AnsuColors.CyanBorder)
                         ) {
                             Icon(
@@ -613,7 +667,7 @@ fun AssistantScreen(
                                 container.voiceEngine.stopSpeaking()
                                 container.orchestrator.cancelCurrentTask()
                             },
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp),
+                            contentPadding = PaddingValues(horizontal = 9.dp, vertical = 2.dp),
                             border = BorderStroke(1.dp, AnsuColors.SignalRose.copy(alpha = 0.6f))
                         ) {
                             Icon(

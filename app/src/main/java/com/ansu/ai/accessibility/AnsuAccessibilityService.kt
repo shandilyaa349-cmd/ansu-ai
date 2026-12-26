@@ -18,6 +18,7 @@ import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import androidx.annotation.RequiresApi
 import com.ansu.ai.capture.ScreenCaptureService
 import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.model.ScreenSnapshot
@@ -57,6 +58,47 @@ object ScreenControllerHolder : ScreenController {
 
     fun setActionSpeed(speed: Float) {
         actionSpeed = speed.coerceIn(0.5f, 2.0f)
+    }
+
+    @Volatile
+    var onManualTakeoverDetected: (() -> Unit)? = null
+
+    @Volatile
+    var isAgentActingProvider: (() -> Boolean)? = null
+
+    @Volatile
+    var manualTakeoverEnabled: Boolean = true
+
+    @Volatile
+    private var lastSelfActionTimestampMs: Long = 0L
+
+    @Volatile
+    private var lastTakeoverEmitMs: Long = 0L
+
+    private const val MANUAL_TAKEOVER_SELF_ACTION_GRACE_MS = 1100L
+    private const val MANUAL_TAKEOVER_COOLDOWN_MS = 2500L
+
+    /** Records that Ansu AI is executing a screen action so resulting events don't trigger manual takeover. */
+    fun markSelfAction() {
+        lastSelfActionTimestampMs = System.currentTimeMillis()
+    }
+
+    internal fun maybeEmitManualTakeover(eventPackage: String, selfPackage: String, eventType: Int) {
+        if (!manualTakeoverEnabled) return
+        if (isAgentActingProvider?.invoke() != true) return
+        if (eventType != AccessibilityEvent.TYPE_VIEW_CLICKED &&
+            eventType != AccessibilityEvent.TYPE_VIEW_SCROLLED
+        ) {
+            return
+        }
+        if (eventPackage == selfPackage) return
+        val now = System.currentTimeMillis()
+        if ((now - lastSelfActionTimestampMs) > MANUAL_TAKEOVER_SELF_ACTION_GRACE_MS &&
+            (now - lastTakeoverEmitMs) > MANUAL_TAKEOVER_COOLDOWN_MS
+        ) {
+            lastTakeoverEmitMs = now
+            onManualTakeoverDetected?.invoke()
+        }
     }
 
     @Volatile
@@ -107,7 +149,9 @@ object ScreenControllerHolder : ScreenController {
                 _lastError.value = "Node index $index not found in the latest screen snapshot."
                 return false
             }
+        markSelfAction()
         return svc.clickNodeInternal(target).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Could not click node [$index] (${target.text.ifBlank { target.contentDescription.ifBlank { target.className } }})."
         }
     }
@@ -118,14 +162,18 @@ object ScreenControllerHolder : ScreenController {
     /** Finds a node matching [text] (exact or contains on text/contentDescription) and clicks it. */
     suspend fun clickText(text: String): Boolean {
         val svc = requireService() ?: return false
+        markSelfAction()
         return svc.clickTextInternal(text).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Could not find or click text '$text' on screen."
         }
     }
 
     override suspend fun tapAt(x: Float, y: Float): Boolean {
         val svc = requireService() ?: return false
+        markSelfAction()
         return svc.tapInternal(x, y).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Tap gesture at ($x, $y) failed or was cancelled."
         }
     }
@@ -135,7 +183,9 @@ object ScreenControllerHolder : ScreenController {
 
     override suspend fun longPressAt(x: Float, y: Float, durationMs: Long): Boolean {
         val svc = requireService() ?: return false
+        markSelfAction()
         return svc.longPressInternal(x, y, durationMs).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Long-press gesture at ($x, $y) failed or was cancelled."
         }
     }
@@ -152,14 +202,18 @@ object ScreenControllerHolder : ScreenController {
         durationMs: Long
     ): Boolean {
         val svc = requireService() ?: return false
+        markSelfAction()
         return svc.swipeInternal(x1, y1, x2, y2, durationMs).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Swipe gesture failed or was cancelled."
         }
     }
 
     override suspend fun scroll(direction: String): Boolean {
         val svc = requireService() ?: return false
+        markSelfAction()
         return svc.scrollInternal(direction).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Scroll '$direction' failed or direction is unsupported."
         }
     }
@@ -169,14 +223,18 @@ object ScreenControllerHolder : ScreenController {
         val targetInfo = nodeIndex?.let { idx ->
             _currentSnapshot.value?.nodes?.firstOrNull { it.index == idx }
         }
+        markSelfAction()
         return svc.typeTextInternal(text, targetInfo, submit).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Could not find an editable field or enter text."
         }
     }
 
     override suspend fun performGlobalAction(action: String): Boolean {
         val svc = requireService() ?: return false
+        markSelfAction()
         return svc.performGlobalActionInternal(action).also { ok ->
+            markSelfAction()
             _lastError.value = if (ok) null else "Global action '$action' failed or is unavailable on this Android version."
         }
     }
@@ -228,12 +286,17 @@ class AnsuAccessibilityService : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
+        val pkg = event.packageName?.toString().orEmpty()
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkg = event.packageName?.toString().orEmpty()
             val cls = event.className?.toString().orEmpty()
             if (pkg.isNotBlank()) lastPackageName = pkg
             if (cls.isNotBlank()) lastActivityName = cls
         }
+        ScreenControllerHolder.maybeEmitManualTakeover(
+            eventPackage = pkg,
+            selfPackage = packageName,
+            eventType = event.eventType
+        )
     }
 
     override fun onInterrupt() {
@@ -368,8 +431,15 @@ class AnsuAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun captureScreenshotBase64(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            captureScreenshotApi30()
+        } else {
+            null
+        }
+    }
 
+    @RequiresApi(Build.VERSION_CODES.R)
+    private suspend fun captureScreenshotApi30(): String? {
         return withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
             suspendCancellableCoroutine { cont ->
                 try {

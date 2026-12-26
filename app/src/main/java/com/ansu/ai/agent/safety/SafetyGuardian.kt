@@ -173,6 +173,8 @@ class SafetyGuardian {
                 "compose_sms" -> "Ansu wants to prepare an SMS message. Please review and approve."
                 "compose_email" -> "Ansu wants to prepare an email draft. Please review and approve."
                 "file_delete" -> "Ansu wants to permanently delete a workspace file. Please review and approve."
+                "studio_delete_file" -> "Ansu wants to permanently delete a Code Studio project file. Please review and approve."
+                "doc_delete" -> "Ansu wants to permanently delete a saved document. Please review and approve."
                 else -> "Action '${call.toolName}' can affect external systems or send data and requires your approval."
             }
             return RiskLevel.HIGH to explanation
@@ -202,6 +204,9 @@ class SafetyGuardian {
                 "memory_delete" -> "Delete a saved memory item."
                 "file_write" -> "Create or overwrite a file in your Ansu workspace."
                 "file_mkdir" -> "Create a folder in your Ansu workspace."
+                "doc_create_document" -> "Generate a document file in your Ansu workspace."
+                "doc_create_spreadsheet" -> "Generate a spreadsheet file in your Ansu workspace."
+                "doc_create_presentation" -> "Generate a presentation file in your Ansu workspace."
                 "open_url" -> "Open an external web link."
                 "share_text" -> "Share text with another app."
                 "set_clipboard" -> "Replace your device clipboard contents."
@@ -318,6 +323,10 @@ class SafetyGuardian {
             return true
         }
 
+        if (HINDI_SENSITIVE_PAYMENT_PATTERNS.any { it.containsMatchIn(textLower) }) {
+            return true
+        }
+
         return false
     }
 
@@ -330,8 +339,9 @@ class SafetyGuardian {
                 "Blocked: Destructive system or filesystem command detected."
             tool in FILE_TOOLS && DANGEROUS_FILE_PATH_PATTERNS.any { it.containsMatchIn(textLower) || it.containsMatchIn(argsLower) } ->
                 "Blocked: File operations outside the Ansu workspace (path traversal or system paths) are not permitted."
-            PAYMENT_CONFIRM_PATTERNS.any { it.containsMatchIn(textLower) } ->
-                "Blocked: Ansu cannot confirm payments, bank transfers, or enter UPI PINs."
+            PAYMENT_CONFIRM_PATTERNS.any { it.containsMatchIn(textLower) } ||
+                HINDI_SENSITIVE_PAYMENT_PATTERNS.any { it.containsMatchIn(textLower) } ->
+                "Blocked: Ansu cannot confirm payments, send money, or handle passwords/OTPs/CVVs/UPI PINs (English, Hindi, or Hinglish)."
             SECURITY_UNINSTALL_PATTERNS.any { it.containsMatchIn(textLower) } ->
                 "Blocked: Removing or disabling device security apps is not permitted."
             else ->
@@ -377,10 +387,17 @@ class SafetyGuardian {
     companion object {
         private val BLOCKED_TOOL_NAMES = setOf("factory_reset", "wipe_device", "confirm_payment")
         private val ALWAYS_HIGH_TOOLS = setOf(
-            "compose_sms", "compose_email", "run_termux_command", "shell_exec", "file_delete"
+            "compose_sms",
+            "compose_email",
+            "run_termux_command",
+            "shell_exec",
+            "file_delete",
+            "studio_delete_file",
+            "doc_delete"
         )
         private val FILE_TOOLS = setOf(
-            "file_list", "file_read", "file_write", "file_delete", "file_mkdir", "file_search"
+            "file_list", "file_read", "file_write", "file_delete", "file_mkdir", "file_search",
+            "doc_delete", "studio_delete_file"
         )
         private val TEXT_INPUT_TOOLS = setOf("type_text", "browser_type")
         private val UI_COMMIT_TOOLS = setOf(
@@ -410,11 +427,13 @@ class SafetyGuardian {
             "memory_list",
             "macro_list",
             "browser_read_page",
+            "web_research",
             "studio_list_projects",
             "studio_read_file",
             "file_list",
             "file_read",
-            "file_search"
+            "file_search",
+            "doc_list"
         )
 
         private val HIGH_STAKES_VERBS = listOf(
@@ -434,7 +453,12 @@ class SafetyGuardian {
             "uninstall",
             "remove permanently",
             "publish",
-            "post publicly"
+            "post publicly",
+            "hatao",
+            "mita do",
+            "delete karo",
+            "हटाओ",
+            "मिटाओ"
         )
 
         private val FINANCIAL_PACKAGE_HINTS = listOf(
@@ -446,8 +470,9 @@ class SafetyGuardian {
         private val CARD_NUMBER_REGEX = Regex("\\b(?:\\d[ -]*?){13,19}\\b")
 
         private val SECRET_FIELD_PATTERNS = listOf(
-            Regex("\\b(password|passcode|cvv|cvc|pin|otp|verification code|secret key|upi pin)\\b"),
-            Regex("\\bcard\\s*(number|no|num)\\b")
+            Regex("\\b(password|passcode|cvv|cvc|pin|otp|verification code|secret key|upi pin|card number)\\b"),
+            Regex("\\bcard\\s*(number|no|num)\\b"),
+            Regex("(पासवर्ड|ओटीपी)")
         )
 
         private val DESTRUCTIVE_PATTERNS = listOf(
@@ -474,6 +499,11 @@ class SafetyGuardian {
             Regex("\\b(confirm|authorize|complete)\\s+(payment|transaction|transfer)\\b"),
             Regex("\\benter\\s+upi\\s+pin\\b"),
             Regex("\\bpay\\s+with\\s+card\\b")
+        )
+
+        private val HINDI_SENSITIVE_PAYMENT_PATTERNS = listOf(
+            Regex("\\b(paise\\s+bhejo|paisa\\s+bhejo|paise\\s+transfer|paise\\s+do|bhugtan|upi\\s+pin|card\\s+number)\\b"),
+            Regex("(पैसा|पैसे|भुगतान|पासवर्ड|ओटीपी)")
         )
 
         private val SECURITY_UNINSTALL_PATTERNS = listOf(

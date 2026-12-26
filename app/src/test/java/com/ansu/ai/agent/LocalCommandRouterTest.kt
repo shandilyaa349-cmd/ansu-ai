@@ -268,4 +268,60 @@ class LocalCommandRouterTest {
         assertEquals("web_app", argsOf(router.route("create a notes app"))["template_type"]?.jsonPrimitive?.content)
         assertEquals("web_app", argsOf(router.route("create a portfolio website"))["template_type"]?.jsonPrimitive?.content)
     }
+
+    @Test
+    fun routesHindiHinglishDocsResearchAndMinimize() {
+        // Apps (Hinglish & Devanagari)
+        assertEquals("open_app", router.route("youtube kholo").toolCalls.single().toolName)
+        assertEquals("open_app", router.route("whatsapp chalu karo").toolCalls.single().toolName)
+        assertEquals("यूट्यूब", argsOf(router.route("यूट्यूब खोलो"))["app"]?.jsonPrimitive?.content)
+        assertEquals("सेटिंग्स", argsOf(router.route("सेटिंग्स खोलो"))["app"]?.jsonPrimitive?.content)
+
+        // Screen (Hinglish & Devanagari)
+        assertEquals("read_screen", router.route("screen pe kya hai").toolCalls.single().toolName)
+        assertEquals("read_screen", router.route("स्क्रीन पढ़ो").toolCalls.single().toolName)
+        assertEquals("down", argsOf(router.route("niche scroll karo"))["direction"]?.jsonPrimitive?.content)
+        assertEquals("up", argsOf(router.route("ऊपर जाओ"))["direction"]?.jsonPrimitive?.content)
+        assertEquals("press_back", router.route("wapas jao").toolCalls.single().toolName)
+        assertEquals("press_back", router.route("वापस जाओ").toolCalls.single().toolName)
+        assertEquals("press_home", router.route("होम जाओ").toolCalls.single().toolName)
+        assertEquals("open_recents", router.route("recents dikhao").toolCalls.single().toolName)
+
+        // Phone (Hinglish & Devanagari)
+        assertTrue(argsOf(router.route("torch jalao"))["enabled"]?.jsonPrimitive?.boolean == true)
+        assertFalse(argsOf(router.route("torch band karo"))["enabled"]?.jsonPrimitive?.boolean == true)
+        assertTrue(argsOf(router.route("टॉर्च जलाओ"))["enabled"]?.jsonPrimitive?.boolean == true)
+        assertEquals("get_battery", router.route("battery kitni hai").toolCalls.single().toolName)
+        assertEquals("get_battery", router.route("बैटरी कितनी है").toolCalls.single().toolName)
+        assertEquals(7, argsOf(router.route("alarm lagao 7 baje"))["hour"]?.jsonPrimitive?.int)
+        assertEquals(300, argsOf(router.route("timer lagao 5 minute"))["duration_seconds"]?.jsonPrimitive?.int)
+        assertEquals("up", argsOf(router.route("awaaz badhao"))["direction"]?.jsonPrimitive?.content)
+        assertEquals("down", argsOf(router.route("awaaz kam karo"))["direction"]?.jsonPrimitive?.content)
+
+        // Research
+        assertEquals("web_research", router.route("research Kotlin coroutines").toolCalls.single().toolName)
+        assertEquals("AI", argsOf(router.route("research karo AI"))["query"]?.jsonPrimitive?.content)
+        assertEquals("weather", argsOf(router.route("google pe dhundho weather"))["query"]?.jsonPrimitive?.content)
+        assertEquals("news", argsOf(router.route("खोजो news"))["query"]?.jsonPrimitive?.content)
+
+        // Docs / Office
+        val docx = router.route("document banao Project Report")
+        assertEquals("doc_create_document", docx.toolCalls.single().toolName)
+        assertEquals("docx", argsOf(docx)["format"]?.jsonPrimitive?.content)
+        val pdf = router.route("pdf banao Invoice")
+        assertEquals("pdf", argsOf(pdf)["format"]?.jsonPrimitive?.content)
+        assertEquals("doc_create_spreadsheet", router.route("excel banao Budget").toolCalls.single().toolName)
+        assertEquals("doc_create_presentation", router.route("ppt banao Pitch").toolCalls.single().toolName)
+        assertEquals("doc_list", router.route("documents dikhao").toolCalls.single().toolName)
+
+        // Coding, memory, minimize/expand, speed
+        assertEquals("calculator", argsOf(router.route("calculator app banao"))["template_type"]?.jsonPrimitive?.content)
+        assertEquals("memory_save", router.route("yaad rakho dark mode").toolCalls.single().toolName)
+        assertEquals("memory_save", router.route("याद रखो मेरी मीटिंग 5 बजे है").toolCalls.single().toolName)
+        assertEquals("memory_list", router.route("meri memory dikhao").toolCalls.single().toolName)
+        assertTrue(argsOf(router.route("minimize karo"))["minimized"]?.jsonPrimitive?.boolean == true)
+        assertFalse(argsOf(router.route("bada karo"))["minimized"]?.jsonPrimitive?.boolean == true)
+        assertEquals(0.7f, argsOf(router.route("speed dheemi karo"))["speed"]?.jsonPrimitive?.content?.toFloat())
+        assertEquals(1.5f, argsOf(router.route("speed tez karo"))["speed"]?.jsonPrimitive?.content?.toFloat())
+    }
 }

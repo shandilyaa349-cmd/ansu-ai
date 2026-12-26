@@ -5,6 +5,7 @@ import com.ansu.ai.core.model.AgentRole
 import com.ansu.ai.core.model.AnnotationKind
 import com.ansu.ai.core.model.BrowserController
 import com.ansu.ai.core.model.CodeStudioController
+import com.ansu.ai.core.model.DocumentController
 import com.ansu.ai.core.model.FileManagerController
 import com.ansu.ai.core.model.MainTab
 import com.ansu.ai.core.model.MemoryItem
@@ -12,6 +13,7 @@ import com.ansu.ai.core.model.MemoryRepository
 import com.ansu.ai.core.model.OverlayAnnotation
 import com.ansu.ai.core.model.OverlayController
 import com.ansu.ai.core.model.PhoneExecutor
+import com.ansu.ai.core.model.ResearchResult
 import com.ansu.ai.core.model.RiskLevel
 import com.ansu.ai.core.model.ScreenCaptureProvider
 import com.ansu.ai.core.model.ScreenController
@@ -38,9 +40,9 @@ import java.util.concurrent.CopyOnWriteArrayList
 
 /**
  * Central registry and dispatcher for Ansu AI's typed tools across every agent role:
- * `SCREEN`, `PHONE`, `BROWSER`, `CODER`, `MEMORY`, `FILES`, and `ORCHESTRATOR`.
+ * `SCREEN`, `PHONE`, `BROWSER`, `CODER`, `DOCS`, `MEMORY`, `FILES`, and `ORCHESTRATOR`.
  *
- * Registers 60 real tools by default and supports registering custom [ToolHandler]s.
+ * Registers 67 real tools by default and supports registering custom [ToolHandler]s.
  */
 class ToolRegistry(
     private val screenController: ScreenController? = null,
@@ -53,7 +55,9 @@ class ToolRegistry(
     registerDefaults: Boolean = true,
     private val fileManagerController: FileManagerController? = null,
     private val screenCaptureProvider: ScreenCaptureProvider? = null,
-    private val onActionSpeedChanged: ((Float) -> Unit)? = null
+    private val onActionSpeedChanged: ((Float) -> Unit)? = null,
+    private val documentController: DocumentController? = null,
+    private val webResearcher: (suspend (query: String, maxResults: Int) -> List<ResearchResult>)? = null
 ) {
     private val handlers = CopyOnWriteArrayList<ToolHandler>()
     @Volatile
@@ -72,6 +76,7 @@ class ToolRegistry(
             register(CoderToolHandler())
             register(MemoryToolHandler())
             register(FileToolHandler())
+            register(DocumentToolHandler())
         }
     }
 
@@ -461,6 +466,16 @@ class ToolRegistry(
                     }
                 }
 
+                "minimize_assistant" -> {
+                    val minimize = args.boolVal("minimized") ?: true
+                    ov.setMinimized(minimize)
+                    ok(
+                        call,
+                        if (minimize) "Minimized floating assistant to edge handle." else "Expanded floating assistant.",
+                        mapOf("minimized" to minimize.toString())
+                    )
+                }
+
                 else -> fail(call, "Unsupported overlay tool '${call.toolName}'.")
             }
         }
@@ -572,12 +587,40 @@ class ToolRegistry(
     }
 
     // -------------------------------------------------------------------------
-    // BROWSER tools (7)
+    // BROWSER tools (8)
     // -------------------------------------------------------------------------
     private inner class BrowserToolHandler : BaseHandler(BROWSER_DEFINITIONS) {
         override suspend fun execute(call: ToolCallRequest): ToolExecutionResult {
-            val bc = browserController ?: return fail(call, "Built-in browser is not available.")
             val args = parseArgs(call.argsJson)
+
+            if (call.toolName == "web_research") {
+                val query = args.str("query")?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return fail(call, "Missing research 'query'.")
+                val maxResults = args.intVal("max_results")?.coerceIn(1, 10) ?: 5
+                val researcher = webResearcher
+                if (researcher == null) {
+                    val bc = browserController
+                        ?: return fail(call, "Web research is not available.")
+                    onEvent?.invoke(AgentEvent.NavigateTab(MainTab.BROWSER))
+                    val state = bc.searchWeb(query)
+                    return if (state.error != null) fail(call, state.error.orEmpty())
+                    else ok(call, "Searched the web for '$query' (${state.url}).", mapOf("url" to state.url))
+                }
+                val results = researcher.invoke(query, maxResults)
+                if (results.isEmpty()) {
+                    return ok(call, "No web research results found for '$query'.")
+                }
+                val formatted = results.mapIndexed { idx, r ->
+                    buildString {
+                        append("${idx + 1}. ${r.title}")
+                        if (r.url.isNotBlank()) append("\n   ${r.url}")
+                        if (r.snippet.isNotBlank()) append("\n   ${r.snippet.take(220)}")
+                    }
+                }.joinToString("\n\n")
+                return ok(call, "Research results for '$query':\n\n$formatted", mapOf("count" to results.size.toString()))
+            }
+
+            val bc = browserController ?: return fail(call, "Built-in browser is not available.")
 
             return when (call.toolName) {
                 "browser_navigate" -> {
@@ -896,6 +939,130 @@ class ToolRegistry(
         }
     }
 
+    // -------------------------------------------------------------------------
+    // DOCS / Office document & presentation tools (5)
+    // -------------------------------------------------------------------------
+    private inner class DocumentToolHandler : BaseHandler(DOC_DEFINITIONS) {
+        override suspend fun execute(call: ToolCallRequest): ToolExecutionResult {
+            val dc = documentController ?: return fail(call, "Document Studio is not available.")
+            val args = parseArgs(call.argsJson)
+
+            return when (call.toolName) {
+                "doc_create_document" -> {
+                    val title = args.str("title")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing document 'title'.")
+                    val content = args.str("content").orEmpty()
+                    val format = args.str("format")?.trim()?.lowercase()?.ifBlank { "docx" } ?: "docx"
+                    dc.createDocument(title, content, format)
+                }
+
+                "doc_create_spreadsheet" -> {
+                    val title = args.str("title")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing spreadsheet 'title'.")
+                    val headers = args.stringList("headers").ifEmpty { listOf("Item", "Value", "Notes") }
+                    val rows = parseSpreadsheetRows(args["rows"])
+                    val format = args.str("format")?.trim()?.lowercase()?.ifBlank { "xlsx" } ?: "xlsx"
+                    dc.createSpreadsheet(title, headers, rows, format)
+                }
+
+                "doc_create_presentation" -> {
+                    val title = args.str("title")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing presentation 'title'.")
+                    val slides = parsePresentationSlides(title, args["slides"])
+                    dc.createPresentation(title, slides)
+                }
+
+                "doc_list" -> {
+                    val docs = dc.listDocuments()
+                    if (docs.isEmpty()) {
+                        ok(call, "No generated documents yet.")
+                    } else {
+                        val lines = docs.take(50).joinToString("\n") { d ->
+                            "- ${d.name} [${d.format.uppercase()}] (${d.sizeBytes} B) — ${d.path}"
+                        }
+                        ok(call, "Documents (${docs.size}):\n$lines")
+                    }
+                }
+
+                "doc_delete" -> {
+                    val path = args.str("path")?.trim()?.takeIf { it.isNotEmpty() }
+                        ?: return fail(call, "Missing document 'path'.")
+                    dc.deleteDocument(path)
+                }
+
+                else -> fail(call, "Unsupported document tool '${call.toolName}'.")
+            }
+        }
+
+        private fun parseSpreadsheetRows(element: kotlinx.serialization.json.JsonElement?): List<List<String>> {
+            if (element == null) return emptyList()
+            return when (element) {
+                is JsonArray -> element.mapNotNull { rowEl ->
+                    when (rowEl) {
+                        is JsonArray -> rowEl.map { runCatching { it.jsonPrimitive.content }.getOrDefault("") }
+                        else -> runCatching {
+                            rowEl.jsonPrimitive.content.split("|", ",").map { it.trim() }
+                        }.getOrNull()
+                    }
+                }
+                else -> runCatching {
+                    val raw = element.jsonPrimitive.content.trim()
+                    if (raw.startsWith("[")) {
+                        val parsed = json.parseToJsonElement(raw).jsonArray
+                        parsed.map { row ->
+                            when (row) {
+                                is JsonArray -> row.map { runCatching { it.jsonPrimitive.content }.getOrDefault("") }
+                                else -> row.jsonPrimitive.content.split("|", ",").map { it.trim() }
+                            }
+                        }
+                    } else {
+                        raw.lines().filter { it.isNotBlank() }.map { line ->
+                            val delim = if (line.contains("|")) "|" else ","
+                            line.split(delim).map { it.trim() }
+                        }
+                    }
+                }.getOrDefault(emptyList())
+            }
+        }
+
+        private fun parsePresentationSlides(
+            deckTitle: String,
+            element: kotlinx.serialization.json.JsonElement?
+        ): List<Pair<String, List<String>>> {
+            val defaultSlides = listOf(
+                deckTitle to listOf("Overview", "Key goals and scope", "Summary"),
+                "Highlights" to listOf("Main takeaway 1", "Main takeaway 2", "Next steps")
+            )
+            if (element == null) return defaultSlides
+            return runCatching {
+                val array = when (element) {
+                    is JsonArray -> element
+                    else -> {
+                        val raw = element.jsonPrimitive.content.trim()
+                        if (raw.startsWith("[")) json.parseToJsonElement(raw).jsonArray
+                        else {
+                            val parsed = raw.lines().filter { it.isNotBlank() }.map { line ->
+                                val parts = line.split(":", limit = 2)
+                                val st = parts[0].trim()
+                                val bullets = if (parts.size > 1) {
+                                    parts[1].split(";", ",").map { it.trim() }.filter { it.isNotEmpty() }
+                                } else emptyList()
+                                st to bullets
+                            }
+                            return parsed.ifEmpty { defaultSlides }
+                        }
+                    }
+                }
+                array.mapNotNull { item ->
+                    val obj = runCatching { item.jsonObject }.getOrNull() ?: return@mapNotNull null
+                    val sTitle = obj.str("title")?.trim().orEmpty().ifBlank { "Slide" }
+                    val bullets = obj.stringList("bullets")
+                    sTitle to bullets
+                }.ifEmpty { defaultSlides }
+            }.getOrDefault(defaultSlides)
+        }
+    }
+
     companion object {
         private fun schema(
             propertiesJson: String = "",
@@ -1067,6 +1234,15 @@ class ToolRegistry(
                 parametersJsonSchema = schema(
                     """"speed":{"type":"number","description":"Speed multiplier between 0.5 (slow/watchable) and 2.0 (fast)."}""",
                     required = listOf("speed")
+                )
+            ),
+            ToolDefinition(
+                name = "minimize_assistant",
+                description = "Collapse or expand the floating AI companion character to an edge-docked handle.",
+                agentRole = AgentRole.ORCHESTRATOR,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"minimized":{"type":"boolean","description":"True to minimize to edge handle, false to expand."}"""
                 )
             )
         )
@@ -1242,6 +1418,16 @@ class ToolRegistry(
                 riskLevel = RiskLevel.LOW,
                 parametersJsonSchema = schema(
                     """"query":{"type":"string","description":"Search query."}""",
+                    required = listOf("query")
+                )
+            ),
+            ToolDefinition(
+                name = "web_research",
+                description = "Search the web without opening a browser tab and return top titles, URLs, and snippets.",
+                agentRole = AgentRole.BROWSER,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"query":{"type":"string","description":"Research query."},"max_results":{"type":"integer","description":"Maximum results (1-10, default 5)."}""",
                     required = listOf("query")
                 )
             ),
@@ -1476,6 +1662,56 @@ class ToolRegistry(
                 parametersJsonSchema = schema(
                     """"query":{"type":"string","description":"Search query."}""",
                     required = listOf("query")
+                )
+            )
+        )
+
+        val DOC_DEFINITIONS: List<ToolDefinition> = listOf(
+            ToolDefinition(
+                name = "doc_create_document",
+                description = "Generate a document (.docx, .pdf, .md, .html, or .txt) in Ansu's workspace.",
+                agentRole = AgentRole.DOCS,
+                riskLevel = RiskLevel.MEDIUM,
+                parametersJsonSchema = schema(
+                    """"title":{"type":"string","description":"Document title."},"content":{"type":"string","description":"Body content (supports # headings and - bullets)."},"format":{"type":"string","enum":["docx","pdf","md","html","txt"],"description":"Output format (default docx)."}""",
+                    required = listOf("title", "content")
+                )
+            ),
+            ToolDefinition(
+                name = "doc_create_spreadsheet",
+                description = "Generate a spreadsheet (.xlsx or .csv) in Ansu's workspace.",
+                agentRole = AgentRole.DOCS,
+                riskLevel = RiskLevel.MEDIUM,
+                parametersJsonSchema = schema(
+                    """"title":{"type":"string","description":"Spreadsheet title."},"headers":{"type":"array","items":{"type":"string"},"description":"Column headers."},"rows":{"type":"string","description":"JSON array of row arrays or newline-separated pipe/comma rows."},"format":{"type":"string","enum":["xlsx","csv"],"description":"Output format (default xlsx)."}""",
+                    required = listOf("title", "headers")
+                )
+            ),
+            ToolDefinition(
+                name = "doc_create_presentation",
+                description = "Generate a PowerPoint (.pptx) presentation deck in Ansu's workspace.",
+                agentRole = AgentRole.DOCS,
+                riskLevel = RiskLevel.MEDIUM,
+                parametersJsonSchema = schema(
+                    """"title":{"type":"string","description":"Deck title."},"slides":{"type":"string","description":"JSON array of {title, bullets} objects or lines formatted 'Slide Title: bullet 1; bullet 2'."}""",
+                    required = listOf("title")
+                )
+            ),
+            ToolDefinition(
+                name = "doc_list",
+                description = "List all generated documents, spreadsheets, and presentations.",
+                agentRole = AgentRole.DOCS,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema()
+            ),
+            ToolDefinition(
+                name = "doc_delete",
+                description = "Permanently delete a generated document (always requires confirmation).",
+                agentRole = AgentRole.DOCS,
+                riskLevel = RiskLevel.HIGH,
+                parametersJsonSchema = schema(
+                    """"path":{"type":"string","description":"Relative document path."}""",
+                    required = listOf("path")
                 )
             )
         )

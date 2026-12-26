@@ -260,4 +260,56 @@ class SafetyGuardianTest {
             }
         }
     }
+
+    @Test
+    fun docDeleteAndStudioDeleteAreAlwaysHighAndHindiSecretsAreBlocked() {
+        val docDel = call("doc_delete", """{"path":"report.docx"}""")
+        val docDelDef = def("doc_delete", RiskLevel.HIGH, AgentRole.DOCS)
+        val studioDel = call("studio_delete_file", """{"path":"index.html"}""")
+        val studioDelDef = def("studio_delete_file", RiskLevel.MEDIUM, AgentRole.CODER)
+
+        for (mode in AutonomyMode.entries) {
+            val d1 = guardian.evaluate(docDel, docDelDef, mode)
+            assertTrue(d1 is SafetyDecision.RequireApproval)
+            assertEquals(RiskLevel.HIGH, (d1 as SafetyDecision.RequireApproval).request.riskLevel)
+
+            val d2 = guardian.evaluate(studioDel, studioDelDef, mode)
+            assertTrue(d2 is SafetyDecision.RequireApproval)
+            assertEquals(RiskLevel.HIGH, (d2 as SafetyDecision.RequireApproval).request.riskLevel)
+        }
+
+        // Traversal on doc_delete is BLOCKED.
+        assertTrue(
+            guardian.evaluate(call("doc_delete", """{"path":"../etc/passwd"}"""), docDelDef, AutonomyMode.AUTONOMOUS_SAFE)
+                is SafetyDecision.Block
+        )
+
+        // Hindi / Hinglish payment, OTP, password phrases are BLOCKED.
+        val blockedPhrases = listOf(
+            "paise bhejo 500",
+            "bhugtan karo",
+            "upi pin 1234",
+            "card number 4111",
+            "मेरा पासवर्ड डालो",
+            "ओटीपी 998877",
+            "पैसे ट्रांसफर करो"
+        )
+        for (phrase in blockedPhrases) {
+            val decision = guardian.evaluate(
+                call("type_text", """{"text":"$phrase"}"""),
+                def("type_text", RiskLevel.MEDIUM, AgentRole.SCREEN),
+                AutonomyMode.AUTONOMOUS_SAFE
+            )
+            assertTrue("Expected Block for '$phrase', got $decision", decision is SafetyDecision.Block)
+        }
+
+        // Hinglish/Hindi delete verbs escalate UI actions to HIGH approval.
+        val deleteUi = guardian.evaluate(
+            call("click_text", """{"text":"file hatao"}"""),
+            def("click_text", RiskLevel.MEDIUM, AgentRole.SCREEN),
+            AutonomyMode.AUTONOMOUS_SAFE
+        )
+        assertTrue(deleteUi is SafetyDecision.RequireApproval)
+        assertEquals(RiskLevel.HIGH, (deleteUi as SafetyDecision.RequireApproval).request.riskLevel)
+    }
 }

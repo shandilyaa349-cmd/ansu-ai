@@ -209,6 +209,7 @@ fun AssistantScreen(
         ProviderType.GEMINI -> "GEMINI"
         ProviderType.GROQ -> "GROQ"
         ProviderType.OPENROUTER -> "OPENROUTER"
+        ProviderType.NVIDIA -> "NVIDIA"
         ProviderType.OLLAMA -> "OLLAMA"
         ProviderType.OPENAI_COMPATIBLE -> "OPENAI"
     }

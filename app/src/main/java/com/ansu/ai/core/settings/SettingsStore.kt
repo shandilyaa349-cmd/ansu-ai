@@ -378,6 +378,7 @@ class SettingsStore internal constructor(
             .putString(KEY_FALLBACK_ORDER, sanitized.fallbackOrder.joinToString(",") { it.name })
             .putBoolean(KEY_ALLOW_REMOTE_SCREEN_UPLOAD, sanitized.allowRemoteScreenUpload)
             .putString(KEY_LISTENING_MODE, sanitized.listeningMode.name)
+            .putString(KEY_SPEED_MODE, sanitized.speedMode.name)
             .putString(KEY_LAST_TASK_CHECKPOINT, sanitized.lastTaskCheckpoint)
             .putString(KEY_ACTIVE_NETWORK_MODE, sanitized.activeNetworkMode)
 

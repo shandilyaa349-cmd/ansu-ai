@@ -51,10 +51,10 @@ private val llmJson = Json {
  */
 fun createDefaultLlmOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
     .connectionPool(okhttp3.ConnectionPool(6, 5, TimeUnit.MINUTES))
-    .connectTimeout(10, TimeUnit.SECONDS)
-    .readTimeout(45, TimeUnit.SECONDS)
-    .writeTimeout(15, TimeUnit.SECONDS)
-    .callTimeout(55, TimeUnit.SECONDS)
+    .connectTimeout(30, TimeUnit.SECONDS)
+    .readTimeout(120, TimeUnit.SECONDS)
+    .writeTimeout(30, TimeUnit.SECONDS)
+    .callTimeout(150, TimeUnit.SECONDS)
     .retryOnConnectionFailure(true)
     .build()
 
@@ -420,12 +420,14 @@ class GeminiClient(
 }
 
 /**
- * OpenAI-compatible Chat Completions client supporting **Groq**, **OpenRouter** (free models,
- * sets `HTTP-Referer` & `X-Title`), **Ollama**, and any custom OpenAI-compatible endpoint.
+ * OpenAI-compatible Chat Completions client supporting **NVIDIA NIM**, **Groq**, **OpenRouter**
+ * (free models, sets `HTTP-Referer` & `X-Title`), **Ollama**, and any custom OpenAI-compatible endpoint.
  */
 class OpenAiCompatClient(
     private val okHttpClient: OkHttpClient = createDefaultLlmOkHttpClient(),
-    override val providerType: ProviderType = ProviderType.OPENAI_COMPATIBLE
+    override val providerType: ProviderType = ProviderType.OPENAI_COMPATIBLE,
+    private val maxRetries: Int = DEFAULT_MAX_RETRIES,
+    private val initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS
 ) : LlmProviderClient {
 
     override suspend fun complete(
@@ -433,6 +435,22 @@ class OpenAiCompatClient(
         tools: List<ToolDefinition>,
         settings: AiSettings,
         onToken: ((String) -> Unit)?
+    ): LlmResponse = completeInternal(
+        messages = messages,
+        tools = tools,
+        settings = settings,
+        onToken = onToken,
+        forceNonStream = false,
+        maxTokens = null
+    )
+
+    internal suspend fun completeInternal(
+        messages: List<LlmChatMessage>,
+        tools: List<ToolDefinition>,
+        settings: AiSettings,
+        onToken: ((String) -> Unit)?,
+        forceNonStream: Boolean,
+        maxTokens: Int?
     ): LlmResponse = withContext(Dispatchers.IO) {
         val activeProvider = settings.provider
         val apiKey = settings.apiKey.trim()
@@ -445,8 +463,17 @@ class OpenAiCompatClient(
 
         val url = resolveChatCompletionsUrl(settings.baseUrl, activeProvider)
         val model = settings.model.trim().ifBlank { activeProvider.defaultModel }
-        val useStream = onToken != null && tools.isEmpty()
-        val payload = buildRequestPayload(messages, tools, model, stream = useStream)
+        val isNvidia = isNvidiaEndpoint(activeProvider, url)
+        val reasoningEffort = resolveReasoningEffort(activeProvider, url, model)
+        val useStream = !forceNonStream && onToken != null && tools.isEmpty()
+        val payload = buildRequestPayload(
+            messages = messages,
+            tools = tools,
+            model = model,
+            stream = useStream,
+            maxTokens = maxTokens,
+            reasoningEffort = reasoningEffort
+        )
 
         val requestBuilder = Request.Builder()
             .url(url)
@@ -463,21 +490,76 @@ class OpenAiCompatClient(
             requestBuilder.addHeader("X-Title", "Ansu AI")
         }
 
-        val startMs = System.currentTimeMillis()
-        com.ansu.ai.core.metrics.RuntimeMetrics.recordApiRequest(activeProvider)
+        val request = requestBuilder.build()
+        val providerLabel = if (isNvidia && activeProvider == ProviderType.OPENAI_COMPATIBLE) {
+            ProviderType.NVIDIA.displayName
+        } else {
+            activeProvider.displayName
+        }
 
-        try {
-            if (useStream) {
-                val (code, retryAfterMs, streamedText, rawBody) = executeStreamingRequest(
-                    okHttpClient,
-                    requestBuilder.build(),
-                    apiKey,
-                    startMs,
-                    extractDelta = { data -> extractOpenAiSseDelta(data) },
-                    onToken = onToken!!
-                )
+        val totalAttempts = (maxRetries.coerceAtLeast(0)) + 1
+        var lastException: LlmProviderException? = null
+
+        for (attempt in 0 until totalAttempts) {
+            val startMs = System.currentTimeMillis()
+            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiRequest(activeProvider)
+
+            try {
+                if (useStream) {
+                    val result = executeStreamingRequest(
+                        client = okHttpClient,
+                        request = request,
+                        secretToRedact = apiKey,
+                        startMs = startMs,
+                        extractDeltaParts = { data -> extractOpenAiSseDeltaParts(data) },
+                        onToken = onToken!!
+                    )
+                    if (result.statusCode !in 200..299) {
+                        val msg = extractApiError(result.statusCode, result.rawBody, providerLabel, apiKey)
+                        com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
+                            activeProvider,
+                            msg,
+                            isRateLimit = result.statusCode == 429,
+                            rateLimitedUntilMs = if (result.statusCode == 429) {
+                                System.currentTimeMillis() + result.retryAfterMs.coerceAtLeast(15_000L)
+                            } else {
+                                0L
+                            }
+                        )
+                        val ex = LlmProviderException(
+                            statusCode = result.statusCode,
+                            message = msg,
+                            retryAfterMs = result.retryAfterMs
+                        )
+                        if (ex.retryable && attempt + 1 < totalAttempts) {
+                            lastException = ex
+                            kotlinx.coroutines.delay(computeRetryDelayMs(attempt, ex.retryAfterMs, initialBackoffMs))
+                            continue
+                        }
+                        throw ex
+                    }
+                    val parsed = if (result.streamedText.isNotEmpty() || result.reasoningContent.isNotEmpty()) {
+                        LlmResponse(
+                            text = result.streamedText.trim(),
+                            providerUsed = activeProvider,
+                            modelUsed = model,
+                            reasoningContent = result.reasoningContent.trim().ifEmpty { null }
+                        )
+                    } else {
+                        parseResponse(result.rawBody, activeProvider, model).also {
+                            if (it.text.isNotEmpty()) onToken(it.text)
+                        }
+                    }
+                    com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(
+                        activeProvider,
+                        (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    )
+                    return@withContext parsed
+                }
+
+                val (code, body, retryAfterMs) = executeRequest(okHttpClient, request, apiKey)
                 if (code !in 200..299) {
-                    val msg = extractApiError(code, rawBody, activeProvider.displayName, apiKey)
+                    val msg = extractApiError(code, body, providerLabel, apiKey)
                     com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
                         activeProvider,
                         msg,
@@ -488,89 +570,104 @@ class OpenAiCompatClient(
                             0L
                         }
                     )
-                    throw LlmProviderException(statusCode = code, message = msg, retryAfterMs = retryAfterMs)
-                }
-                val parsed = if (streamedText.isNotEmpty()) {
-                    LlmResponse(
-                        text = streamedText.trim(),
-                        providerUsed = activeProvider,
-                        modelUsed = model
-                    )
-                } else {
-                    parseResponse(rawBody, activeProvider, model).also {
-                        if (it.text.isNotEmpty()) onToken(it.text)
+                    val ex = LlmProviderException(statusCode = code, message = msg, retryAfterMs = retryAfterMs)
+                    if (ex.retryable && attempt + 1 < totalAttempts) {
+                        lastException = ex
+                        kotlinx.coroutines.delay(computeRetryDelayMs(attempt, ex.retryAfterMs, initialBackoffMs))
+                        continue
                     }
+                    throw ex
+                }
+
+                val parsed = parseResponse(body, activeProvider, model)
+                if (parsed.text.isNotEmpty()) {
+                    com.ansu.ai.core.metrics.RuntimeMetrics.recordLlmTtft(
+                        (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+                    )
+                    onToken?.invoke(parsed.text)
                 }
                 com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(
                     activeProvider,
                     (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                 )
                 return@withContext parsed
-            }
-
-            val (code, body, retryAfterMs) = executeRequest(okHttpClient, requestBuilder.build(), apiKey)
-            if (code !in 200..299) {
-                val msg = extractApiError(code, body, activeProvider.displayName, apiKey)
-                com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(
-                    activeProvider,
-                    msg,
-                    isRateLimit = code == 429,
-                    rateLimitedUntilMs = if (code == 429) {
-                        System.currentTimeMillis() + retryAfterMs.coerceAtLeast(15_000L)
-                    } else {
-                        0L
-                    }
+            } catch (e: LlmProviderException) {
+                throw e
+            } catch (e: IOException) {
+                val safe = formatNetworkError(e, providerLabel, activeProvider, url, apiKey)
+                com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(activeProvider, safe)
+                val ex = LlmProviderException(
+                    statusCode = 0,
+                    message = safe,
+                    retryable = true,
+                    cause = e
                 )
-                throw LlmProviderException(statusCode = code, message = msg, retryAfterMs = retryAfterMs)
+                if (attempt + 1 < totalAttempts) {
+                    lastException = ex
+                    kotlinx.coroutines.delay(computeRetryDelayMs(attempt, 0L, initialBackoffMs))
+                    continue
+                }
+                throw ex
             }
-
-            val parsed = parseResponse(body, activeProvider, model)
-            if (parsed.text.isNotEmpty()) {
-                com.ansu.ai.core.metrics.RuntimeMetrics.recordLlmTtft((System.currentTimeMillis() - startMs).coerceAtLeast(0L))
-                onToken?.invoke(parsed.text)
-            }
-            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiSuccess(
-                activeProvider,
-                (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
-            )
-            parsed
-        } catch (e: LlmProviderException) {
-            throw e
-        } catch (e: IOException) {
-            val hint = if (activeProvider == ProviderType.OLLAMA) {
-                " Cannot reach Ollama at $url — verify it is running and reachable from this device."
-            } else {
-                ""
-            }
-            val safe = "${sanitizeSecret(e.message ?: "Network error", apiKey)}$hint"
-            com.ansu.ai.core.metrics.RuntimeMetrics.recordApiError(activeProvider, safe)
-            throw LlmProviderException(
-                statusCode = 0,
-                message = safe,
-                retryable = true,
-                cause = e
-            )
         }
+
+        throw lastException ?: LlmProviderException(
+            statusCode = 0,
+            message = "$providerLabel request failed after $totalAttempts attempts.",
+            retryable = true
+        )
     }
 
     override suspend fun testConnection(settings: AiSettings): Result<String> = runCatching {
-        val response = complete(
+        val startMs = System.currentTimeMillis()
+        val response = completeInternal(
             messages = listOf(LlmChatMessage(role = "user", content = "Reply with OK")),
             tools = emptyList(),
-            settings = settings
+            settings = settings,
+            onToken = null,
+            forceNonStream = true,
+            maxTokens = TEST_CONNECTION_MAX_TOKENS
         )
-        val preview = response.text.trim().ifBlank { "OK" }.take(60)
-        "Connected to ${response.providerUsed.displayName} (${response.modelUsed}): $preview"
+        val elapsedMs = (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
+        val preview = response.text.trim().ifBlank {
+            if (!response.reasoningContent.isNullOrBlank()) "(reasoning received)" else ""
+        }.take(60)
+        if (preview.isEmpty()) {
+            throw LlmProviderException(
+                statusCode = 502,
+                message = "${response.providerUsed.displayName} returned an empty response for ${response.modelUsed}."
+            )
+        }
+        "Connected to ${response.providerUsed.displayName} (${response.modelUsed}) in ${elapsedMs}ms: $preview"
     }
 
     internal fun resolveChatCompletionsUrl(rawBaseUrl: String, provider: ProviderType): String {
-        val base = rawBaseUrl.trim().ifBlank { provider.defaultBaseUrl }.trimEnd('/')
-        if (base.endsWith("/chat/completions", ignoreCase = true)) {
-            return base
+        val raw = rawBaseUrl.trim().ifBlank { provider.defaultBaseUrl }.trimEnd('/')
+        if (raw.isEmpty()) return ""
+
+        // Strip trailing /chat/completions so we can normalize /v1 cleanly without ever duplicating /v1 or the suffix.
+        val hadCompletionsSuffix = raw.endsWith("/chat/completions", ignoreCase = true)
+        var base = if (hadCompletionsSuffix) {
+            raw.dropLast("/chat/completions".length).trimEnd('/')
+        } else {
+            raw
         }
-        if (provider == ProviderType.OLLAMA && !base.endsWith("/v1", ignoreCase = true)) {
-            return "$base/v1/chat/completions"
+
+        // Collapse accidental duplicate /v1 segments at the tail (e.g. .../v1/v1 -> .../v1).
+        while (base.endsWith("/v1/v1", ignoreCase = true)) {
+            base = base.dropLast(3).trimEnd('/')
         }
+
+        val needsV1Prefix = !base.endsWith("/v1", ignoreCase = true) && (
+            provider == ProviderType.OLLAMA ||
+                provider == ProviderType.NVIDIA ||
+                base.contains("integrate.api.nvidia.com", ignoreCase = true) ||
+                base.equals("https://api.openai.com", ignoreCase = true)
+            )
+        if (needsV1Prefix) {
+            base = "$base/v1"
+        }
+
         return "$base/chat/completions"
     }
 
@@ -578,12 +675,20 @@ class OpenAiCompatClient(
         messages: List<LlmChatMessage>,
         tools: List<ToolDefinition>,
         model: String,
-        stream: Boolean = false
+        stream: Boolean = false,
+        maxTokens: Int? = null,
+        reasoningEffort: String? = null
     ): JsonObject = buildJsonObject {
         put("model", model)
         put("temperature", 0.2)
         if (stream) {
             put("stream", true)
+        }
+        if (maxTokens != null && maxTokens > 0) {
+            put("max_tokens", maxTokens)
+        }
+        if (!reasoningEffort.isNullOrBlank()) {
+            put("reasoning_effort", reasoningEffort)
         }
 
         put("messages", buildJsonArray {
@@ -696,6 +801,10 @@ class OpenAiCompatClient(
         val message = choice["message"]?.jsonObject
 
         val text = extractMessageContent(message?.get("content"))
+        val reasoning = extractMessageContent(message?.get("reasoning_content"))
+            .ifBlank { extractMessageContent(message?.get("reasoning")) }
+            .trim()
+            .ifEmpty { null }
         val toolCalls = mutableListOf<ToolCallRequest>()
 
         val rawToolCalls = message?.get("tool_calls")?.jsonArray.orEmpty()
@@ -729,7 +838,8 @@ class OpenAiCompatClient(
             toolCalls = toolCalls,
             rawFinishReason = finishReason,
             providerUsed = provider,
-            modelUsed = model
+            modelUsed = model,
+            reasoningContent = reasoning
         )
     }
 
@@ -740,6 +850,42 @@ class OpenAiCompatClient(
             runCatching { item.jsonObject["text"]?.jsonPrimitive?.contentOrNull }.getOrNull()
         }.joinToString("")
         else -> ""
+    }
+
+    companion object {
+        const val TEST_CONNECTION_MAX_TOKENS = 128
+        const val DEFAULT_MAX_RETRIES = 2
+        const val DEFAULT_INITIAL_BACKOFF_MS = 800L
+        const val MAX_BACKOFF_MS = 10_000L
+
+        internal fun isNvidiaEndpoint(provider: ProviderType, baseUrlOrUrl: String): Boolean =
+            provider == ProviderType.NVIDIA ||
+                baseUrlOrUrl.contains("integrate.api.nvidia.com", ignoreCase = true) ||
+                baseUrlOrUrl.contains("api.nvidia.com", ignoreCase = true)
+
+        internal fun resolveReasoningEffort(
+            provider: ProviderType,
+            baseUrlOrUrl: String,
+            model: String
+        ): String? = if (
+            isNvidiaEndpoint(provider, baseUrlOrUrl) ||
+            model.contains("thinkingmachines/", ignoreCase = true) ||
+            model.contains("inkling", ignoreCase = true)
+        ) {
+            "low"
+        } else {
+            null
+        }
+
+        internal fun computeRetryDelayMs(
+            attempt: Int,
+            retryAfterMs: Long,
+            initialBackoffMs: Long = DEFAULT_INITIAL_BACKOFF_MS
+        ): Long {
+            if (retryAfterMs > 0L) return retryAfterMs.coerceIn(0L, 30_000L)
+            val shift = attempt.coerceIn(0, 6)
+            return (initialBackoffMs.coerceAtLeast(0L) * (1L shl shift)).coerceAtMost(MAX_BACKOFF_MS)
+        }
     }
 }
 
@@ -807,6 +953,7 @@ class MultiProviderLlmClient(
             ProviderType.GEMINI -> geminiClient.testConnection(settings)
             ProviderType.GROQ,
             ProviderType.OPENROUTER,
+            ProviderType.NVIDIA,
             ProviderType.OPENAI_COMPATIBLE,
             ProviderType.OLLAMA -> openAiCompatClient.testConnection(settings)
             ProviderType.LOCAL_OFFLINE -> Result.success(
@@ -825,6 +972,7 @@ class MultiProviderLlmClient(
         ProviderType.GEMINI -> geminiClient.complete(messages, tools, scopedSettings, onToken)
         ProviderType.GROQ,
         ProviderType.OPENROUTER,
+        ProviderType.NVIDIA,
         ProviderType.OPENAI_COMPATIBLE,
         ProviderType.OLLAMA -> openAiCompatClient.complete(messages, tools, scopedSettings, onToken)
         ProviderType.LOCAL_OFFLINE -> LlmResponse(
@@ -889,11 +1037,17 @@ class MultiProviderLlmClient(
     }
 }
 
+internal data class OpenAiSseDelta(
+    val content: String = "",
+    val reasoningContent: String = ""
+)
+
 private data class SseStreamResult(
     val statusCode: Int,
     val retryAfterMs: Long,
     val streamedText: String,
-    val rawBody: String
+    val rawBody: String,
+    val reasoningContent: String = ""
 )
 
 private suspend fun executeRequest(
@@ -907,8 +1061,7 @@ private suspend fun executeRequest(
     call.enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (cont.isActive) {
-                val safeMsg = sanitizeSecret(e.message ?: "Network request failed", secretToRedact)
-                cont.resumeWithException(IOException(safeMsg, e))
+                cont.resumeWithException(e)
             }
         }
 
@@ -919,9 +1072,7 @@ private suspend fun executeRequest(
                     res.body?.string().orEmpty()
                 } catch (e: IOException) {
                     if (cont.isActive) {
-                        cont.resumeWithException(
-                            IOException(sanitizeSecret(e.message ?: "Failed reading response", secretToRedact), e)
-                        )
+                        cont.resumeWithException(e)
                     }
                     return
                 }
@@ -938,7 +1089,8 @@ private suspend fun executeStreamingRequest(
     request: Request,
     secretToRedact: String,
     startMs: Long,
-    extractDelta: (String) -> String,
+    extractDelta: ((String) -> String)? = null,
+    extractDeltaParts: ((String) -> OpenAiSseDelta)? = null,
     onToken: (String) -> Unit
 ): SseStreamResult = suspendCancellableCoroutine { cont ->
     val call = client.newCall(request)
@@ -947,8 +1099,7 @@ private suspend fun executeStreamingRequest(
     call.enqueue(object : Callback {
         override fun onFailure(call: Call, e: IOException) {
             if (cont.isActive) {
-                val safeMsg = sanitizeSecret(e.message ?: "Network request failed", secretToRedact)
-                cont.resumeWithException(IOException(safeMsg, e))
+                cont.resumeWithException(e)
             }
         }
 
@@ -962,9 +1113,7 @@ private suspend fun executeStreamingRequest(
                         body?.string().orEmpty()
                     } catch (e: IOException) {
                         if (cont.isActive) {
-                            cont.resumeWithException(
-                                IOException(sanitizeSecret(e.message ?: "Failed reading response", secretToRedact), e)
-                            )
+                            cont.resumeWithException(e)
                         }
                         return
                     }
@@ -975,6 +1124,7 @@ private suspend fun executeStreamingRequest(
                 }
 
                 val accumulated = StringBuilder()
+                val accumulatedReasoning = StringBuilder()
                 val rawFallback = StringBuilder()
                 var ttftRecorded = false
 
@@ -989,16 +1139,23 @@ private suspend fun executeStreamingRequest(
                                 if (trimmed.startsWith("data:")) {
                                     val data = trimmed.removePrefix("data:").trim()
                                     if (data == "[DONE]" || data.isEmpty()) continue
-                                    val delta = extractDelta(data)
-                                    if (delta.isNotEmpty()) {
+                                    val parts = when {
+                                        extractDeltaParts != null -> extractDeltaParts(data)
+                                        extractDelta != null -> OpenAiSseDelta(content = extractDelta(data))
+                                        else -> OpenAiSseDelta()
+                                    }
+                                    if (parts.reasoningContent.isNotEmpty()) {
+                                        accumulatedReasoning.append(parts.reasoningContent)
+                                    }
+                                    if (parts.content.isNotEmpty()) {
                                         if (!ttftRecorded) {
                                             ttftRecorded = true
                                             com.ansu.ai.core.metrics.RuntimeMetrics.recordLlmTtft(
                                                 (System.currentTimeMillis() - startMs).coerceAtLeast(0L)
                                             )
                                         }
-                                        accumulated.append(delta)
-                                        onToken(delta)
+                                        accumulated.append(parts.content)
+                                        onToken(parts.content)
                                     }
                                 } else {
                                     rawFallback.appendLine(line)
@@ -1008,19 +1165,33 @@ private suspend fun executeStreamingRequest(
                     }
                 } catch (e: IOException) {
                     if (cont.isActive) {
-                        if (accumulated.isNotEmpty()) {
-                            cont.resume(SseStreamResult(res.code, retryAfterMs, accumulated.toString(), rawFallback.toString()))
-                        } else {
-                            cont.resumeWithException(
-                                IOException(sanitizeSecret(e.message ?: "Stream interrupted", secretToRedact), e)
+                        if (accumulated.isNotEmpty() || accumulatedReasoning.isNotEmpty()) {
+                            cont.resume(
+                                SseStreamResult(
+                                    statusCode = res.code,
+                                    retryAfterMs = retryAfterMs,
+                                    streamedText = accumulated.toString(),
+                                    rawBody = rawFallback.toString(),
+                                    reasoningContent = accumulatedReasoning.toString()
+                                )
                             )
+                        } else {
+                            cont.resumeWithException(e)
                         }
                     }
                     return
                 }
 
                 if (cont.isActive) {
-                    cont.resume(SseStreamResult(res.code, retryAfterMs, accumulated.toString(), rawFallback.toString()))
+                    cont.resume(
+                        SseStreamResult(
+                            statusCode = res.code,
+                            retryAfterMs = retryAfterMs,
+                            streamedText = accumulated.toString(),
+                            rawBody = rawFallback.toString(),
+                            reasoningContent = accumulatedReasoning.toString()
+                        )
+                    )
                 }
             }
         }
@@ -1042,23 +1213,57 @@ internal fun extractGeminiSseDelta(data: String): String = runCatching {
     }
 }.getOrDefault("")
 
-internal fun extractOpenAiSseDelta(data: String): String = runCatching {
+internal fun extractOpenAiSseDeltaParts(data: String): OpenAiSseDelta = runCatching {
     val root = llmJson.parseToJsonElement(data).jsonObject
-    val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return@runCatching ""
-    val deltaContent = choice["delta"]?.jsonObject?.get("content")
-    when (deltaContent) {
-        is JsonPrimitive -> deltaContent.contentOrNull.orEmpty()
-        is JsonArray -> deltaContent.mapNotNull { item ->
+    val choice = root["choices"]?.jsonArray?.firstOrNull()?.jsonObject ?: return@runCatching OpenAiSseDelta()
+    val deltaObj = choice["delta"]?.jsonObject ?: return@runCatching OpenAiSseDelta()
+
+    fun extractField(key: String): String = when (val el = deltaObj[key]) {
+        is JsonPrimitive -> el.contentOrNull.orEmpty()
+        is JsonArray -> el.mapNotNull { item ->
             runCatching { item.jsonObject["text"]?.jsonPrimitive?.contentOrNull }.getOrNull()
         }.joinToString("")
         else -> ""
     }
-}.getOrDefault("")
+
+    val content = extractField("content")
+    val reasoning = extractField("reasoning_content").ifEmpty { extractField("reasoning") }
+    OpenAiSseDelta(content = content, reasoningContent = reasoning)
+}.getOrDefault(OpenAiSseDelta())
+
+internal fun extractOpenAiSseDelta(data: String): String = extractOpenAiSseDeltaParts(data).content
 
 internal fun parseRetryAfterMs(headerValue: String?): Long {
     val raw = headerValue?.trim()?.takeIf { it.isNotEmpty() } ?: return 0L
     val seconds = raw.toLongOrNull() ?: return 0L
     return (seconds.coerceIn(0L, 300L)) * 1000L
+}
+
+private fun formatNetworkError(
+    e: IOException,
+    providerLabel: String,
+    provider: ProviderType,
+    url: String,
+    secretToRedact: String
+): String {
+    val raw = sanitizeSecret(e.message ?: "Network error", secretToRedact)
+    val base = when (e) {
+        is java.net.SocketTimeoutException -> {
+            if (raw.contains("connect", ignoreCase = true)) {
+                "$providerLabel connection timed out (30s) reaching $url."
+            } else {
+                "$providerLabel read timed out (120s) waiting for response."
+            }
+        }
+        is java.net.UnknownHostException -> "$providerLabel host could not be resolved. Check your internet connection."
+        else -> "$providerLabel network error: $raw"
+    }
+    val hint = if (provider == ProviderType.OLLAMA) {
+        " Verify Ollama is running and reachable from this device."
+    } else {
+        ""
+    }
+    return sanitizeSecret(base + hint, secretToRedact)
 }
 
 private fun parseSchemaObject(rawSchema: String): JsonObject {
@@ -1087,7 +1292,7 @@ private fun parseJsonObjectOrEmpty(raw: String): JsonObject {
     }
 }
 
-private fun extractApiError(
+internal fun extractApiError(
     statusCode: Int,
     body: String,
     providerName: String,
@@ -1099,19 +1304,32 @@ private fun extractApiError(
         when (err) {
             is JsonObject -> err["message"]?.jsonPrimitive?.contentOrNull
             is JsonPrimitive -> err.contentOrNull
-            else -> root["message"]?.jsonPrimitive?.contentOrNull
+            else -> root["detail"]?.jsonPrimitive?.contentOrNull
+                ?: root["message"]?.jsonPrimitive?.contentOrNull
+                ?: root["title"]?.jsonPrimitive?.contentOrNull
         }
     }.getOrNull()
 
+    val plainFallback = if (parsedMessage.isNullOrBlank()) {
+        val trimmed = body.trim()
+        if (trimmed.isNotEmpty() && !trimmed.startsWith("<", ignoreCase = false)) {
+            trimmed.replace(Regex("\\s+"), " ")
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+
     val base = when (statusCode) {
-        401, 403 -> "$providerName rejected the API key ($statusCode)."
-        404 -> "$providerName model or endpoint was not found (404)."
-        429 -> "$providerName rate limit reached (429). Please wait a moment and try again."
-        in 500..599 -> "$providerName is temporarily unavailable ($statusCode)."
+        401, 403 -> "$providerName rejected the API key (HTTP $statusCode)."
+        404 -> "$providerName model or endpoint was not found (HTTP 404)."
+        429 -> "$providerName rate limit reached (HTTP 429). Please wait a moment and try again."
+        in 500..599 -> "$providerName is temporarily unavailable (HTTP $statusCode)."
         else -> "$providerName request failed (HTTP $statusCode)."
     }
 
-    val detail = parsedMessage?.trim()?.take(220)
+    val detail = (parsedMessage ?: plainFallback)?.trim()?.take(220)
     val combined = if (!detail.isNullOrBlank()) "$base $detail" else base
     return sanitizeSecret(combined, secretToRedact)
 }

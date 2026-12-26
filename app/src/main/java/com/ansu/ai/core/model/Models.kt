@@ -113,6 +113,22 @@ enum class ProviderType(
         ),
         rateLimitHint = "Free tier ($0): 20 RPM / 50 RPD (1,000 RPD after $10 credit)"
     ),
+    NVIDIA(
+        displayName = "NVIDIA NIM",
+        defaultBaseUrl = "https://integrate.api.nvidia.com/v1",
+        defaultModel = "thinkingmachines/inkling-2-mini",
+        requiresApiKey = true,
+        supportsVision = false,
+        supportsTools = true,
+        supportsStreaming = true,
+        visionModel = "",
+        presetModels = listOf(
+            "thinkingmachines/inkling-2-mini",
+            "nvidia/llama-3.1-nemotron-70b-instruct",
+            "meta/llama-3.3-70b-instruct"
+        ),
+        rateLimitHint = "NVIDIA NIM OpenAI-compatible API — uses reasoning_effort: low for faster replies"
+    ),
     OPENAI_COMPATIBLE(
         displayName = "OpenAI-Compatible",
         defaultBaseUrl = "https://api.openai.com/v1",

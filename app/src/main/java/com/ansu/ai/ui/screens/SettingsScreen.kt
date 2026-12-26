@@ -85,6 +85,7 @@ private fun providerHint(provider: ProviderType): String = when (provider) {
     ProviderType.GEMINI -> "Free tier available via Google AI Studio (aistudio.google.com). Fast multimodal vision & tool calling."
     ProviderType.GROQ -> "Ultra-fast free tier (console.groq.com) running Llama 3.3 70B & open models."
     ProviderType.OPENROUTER -> "Access dozens of free (:free) open-source & Gemini models via openrouter.ai."
+    ProviderType.NVIDIA -> "NVIDIA NIM OpenAI-compatible API (integrate.api.nvidia.com/v1). Default: thinkingmachines/inkling-2-mini with reasoning_effort: low and 30s/120s timeouts."
     ProviderType.OLLAMA -> "100% private local/LAN server running Llama, Qwen, or DeepSeek with zero cloud keys."
     ProviderType.OPENAI_COMPATIBLE -> "Works with Together, Fireworks, DeepSeek, LM Studio, or any OpenAI-compatible endpoint."
 }

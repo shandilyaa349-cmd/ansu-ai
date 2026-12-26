@@ -238,7 +238,8 @@ data class LlmResponse(
     val toolCalls: List<ToolCallRequest> = emptyList(),
     val rawFinishReason: String? = null,
     val providerUsed: ProviderType = ProviderType.LOCAL_OFFLINE,
-    val modelUsed: String = ""
+    val modelUsed: String = "",
+    val reasoningContent: String? = null
 )
 
 interface LlmProviderClient {

@@ -350,7 +350,32 @@ class LocalCommandRouter {
             .find(original)
         if (pptMatch != null) {
             val title = (pptMatch.groupValues[1].ifBlank { pptMatch.groupValues[2] }).trim().trimEnd('.')
-            val slidesJson = """[{"title":"$title","bullets":["Overview","Key Objectives","Timeline"]},{"title":"Key Highlights","bullets":["Important insight 1","Important insight 2","Action items"]},{"title":"Next Steps","bullets":["Review details","Assign owners","Share deck"]}]"""
+            val slidesJson = kotlinx.serialization.json.buildJsonArray {
+                add(buildJsonObject {
+                    put("title", title)
+                    put("bullets", kotlinx.serialization.json.buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive("Overview"))
+                        add(kotlinx.serialization.json.JsonPrimitive("Key Objectives"))
+                        add(kotlinx.serialization.json.JsonPrimitive("Timeline"))
+                    })
+                })
+                add(buildJsonObject {
+                    put("title", "Key Highlights")
+                    put("bullets", kotlinx.serialization.json.buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive("Important insight 1"))
+                        add(kotlinx.serialization.json.JsonPrimitive("Important insight 2"))
+                        add(kotlinx.serialization.json.JsonPrimitive("Action items"))
+                    })
+                })
+                add(buildJsonObject {
+                    put("title", "Next Steps")
+                    put("bullets", kotlinx.serialization.json.buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive("Review details"))
+                        add(kotlinx.serialization.json.JsonPrimitive("Assign owners"))
+                        add(kotlinx.serialization.json.JsonPrimitive("Share deck"))
+                    })
+                })
+            }.toString()
             return LocalRouteResult(
                 toolCalls = listOf(
                     call(
@@ -484,6 +509,16 @@ class LocalCommandRouter {
             return LocalRouteResult(
                 toolCalls = listOf(call(requestId, "file_mkdir", buildJsonObject { put("path", path) })),
                 spokenReply = if (lower.contains("banao")) "Folder $path bana raha hoon." else "Creating folder $path."
+            )
+        }
+
+        val downloadsMatch = Regex("^(?:find|search|list|show|check)\\s+(?:my\\s+)?downloads?(?:\\s+(?:files?|for|named|matching)\\s+(.+))?$|^downloaded\\s+files?\\s*(?:for\\s+(.+))?$|^downloads?\\s+dikhao$|^डाउनलोड(?:\\s+फाइल|\\s+फ़ाइल)?\\s*(?:दिखाओ|खोजो)?$", RegexOption.IGNORE_CASE)
+            .find(original)
+        if (downloadsMatch != null) {
+            val q = (downloadsMatch.groupValues[1].ifBlank { downloadsMatch.groupValues[2] }).trim().trimEnd('.')
+            return LocalRouteResult(
+                toolCalls = listOf(call(requestId, "file_search_downloads", buildJsonObject { if (q.isNotBlank()) put("query", q) })),
+                spokenReply = if (q.isNotBlank()) "Searching your Downloads for $q." else "Checking your downloaded files."
             )
         }
 

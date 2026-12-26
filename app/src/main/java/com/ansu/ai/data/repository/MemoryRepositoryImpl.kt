@@ -13,13 +13,16 @@ import com.ansu.ai.data.db.ChatMessageEntity
 import com.ansu.ai.data.db.MemoryItemEntity
 import com.ansu.ai.data.db.WorkflowMacroEntity
 import com.ansu.ai.data.memory.MemoryExtractor
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Room-backed implementation of [MemoryRepository] covering chat sessions/messages,
@@ -39,6 +42,7 @@ class MemoryRepositoryImpl(
         encodeDefaults = true
     }
     private val tagsSerializer = ListSerializer(String.serializer())
+    private val auditInsertCounter = AtomicInteger(0)
 
     // --- Chat sessions & messages ---
 
@@ -92,14 +96,16 @@ class MemoryRepositoryImpl(
 
     override suspend fun searchMemories(query: String, limit: Int): List<MemoryItem> {
         if (limit <= 0) return emptyList()
+        val safeLimit = limit.coerceAtMost(MAX_SEARCH_RESULTS)
+        val trimmedQuery = query.trim()
         val all = memoryDao.getAll().map { it.toDomain() }
-        if (query.isBlank()) {
-            return all.take(limit)
+        if (trimmedQuery.isEmpty()) {
+            return all.take(safeLimit)
         }
         return MemoryExtractor.rankRelevant(
-            query = query,
+            query = trimmedQuery,
             items = all,
-            limit = limit,
+            limit = safeLimit,
             requireMatch = true
         )
     }
@@ -198,6 +204,47 @@ class MemoryRepositoryImpl(
             entry
         }
         auditLogDao.insert(normalized.toEntity())
+        val count = auditInsertCounter.incrementAndGet()
+        if (count == 1 || count % PRUNE_INTERVAL == 0) {
+            try {
+                pruneOldAuditLogs(DEFAULT_AUDIT_RETENTION)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                safeLogW("Auto-prune of audit logs failed: ${e.javaClass.simpleName}")
+            }
+        }
+    }
+
+    /**
+     * Retains only the newest [keepMax] audit log entries so SQLite storage remains bounded.
+     */
+    suspend fun pruneOldAuditLogs(keepMax: Int = DEFAULT_AUDIT_RETENTION) {
+        val safeKeep = keepMax.coerceAtLeast(0)
+        withContext(Dispatchers.IO) {
+            if (safeKeep == 0) {
+                auditLogDao.clearAll()
+            } else {
+                try {
+                    database.runInTransaction {
+                        database.openHelper.writableDatabase.execSQL(
+                            "DELETE FROM audit_logs WHERE id NOT IN (" +
+                                "SELECT id FROM audit_logs ORDER BY timestampMs DESC, id DESC LIMIT ?)",
+                            arrayOf<Any>(safeKeep)
+                        )
+                    }
+                    database.invalidationTracker.refreshVersionsAsync()
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    safeLogW("pruneOldAuditLogs failed: ${e.javaClass.simpleName}")
+                }
+            }
+        }
+    }
+
+    private fun safeLogW(message: String) {
+        runCatching { android.util.Log.w(TAG, message) }
     }
 
     suspend fun searchAuditLogs(query: String, limit: Int = 100): List<AuditLogEntry> {
@@ -349,5 +396,12 @@ class MemoryRepositoryImpl(
         if (tagsJson.isBlank()) return emptyList()
         return runCatching { json.decodeFromString(tagsSerializer, tagsJson) }
             .getOrDefault(emptyList())
+    }
+
+    companion object {
+        private const val TAG = "MemoryRepositoryImpl"
+        const val DEFAULT_AUDIT_RETENTION = 500
+        private const val PRUNE_INTERVAL = 50
+        private const val MAX_SEARCH_RESULTS = 100
     }
 }

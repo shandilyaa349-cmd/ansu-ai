@@ -130,6 +130,7 @@ fun assistantStateColor(state: AssistantState): Color = when (state) {
     AssistantState.SPEAKING -> AnsuColors.SignalMint
     AssistantState.PAUSED -> Color(0xFF67E8F9)
     AssistantState.AWAITING_APPROVAL -> AnsuColors.SignalAmber
+    AssistantState.SUCCESS -> AnsuColors.SignalMint
     AssistantState.ERROR -> AnsuColors.SignalRose
 }
 
@@ -141,6 +142,7 @@ fun assistantStateLabel(state: AssistantState): String = when (state) {
     AssistantState.SPEAKING -> "Speaking"
     AssistantState.PAUSED -> "PAUSED"
     AssistantState.AWAITING_APPROVAL -> "Approval"
+    AssistantState.SUCCESS -> "Done"
     AssistantState.ERROR -> "Error"
 }
 

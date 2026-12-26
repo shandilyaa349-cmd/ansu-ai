@@ -114,6 +114,31 @@ class AgentOrchestrator(
         val trimmed = text.trim()
         if (trimmed.isEmpty()) return
 
+        // Direct lifecycle voice/text controls execute immediately without wiping active task state.
+        val lower = trimmed.lowercase().trimEnd('.', '!', '।')
+        when {
+            DIRECT_PAUSE_REGEX.matches(lower) -> {
+                if (_isRunning.value || activeRequestId.get() != null) {
+                    pauseTask()
+                } else {
+                    setState(AssistantState.IDLE, "Nothing is running right now.")
+                }
+                return
+            }
+            DIRECT_RESUME_REGEX.matches(lower) -> {
+                if (_isPaused.value) {
+                    resumeTask()
+                } else {
+                    setState(AssistantState.IDLE, "No paused task to resume.")
+                }
+                return
+            }
+            DIRECT_STOP_REGEX.matches(lower) -> {
+                cancelCurrentTask()
+                return
+            }
+        }
+
         // Barge-in: halt speech, reset pause/corrections, cancel prior run, clear waiting approvals.
         voiceController?.stopSpeaking()
         val previousJob = activeJob
@@ -720,16 +745,19 @@ class AgentOrchestrator(
         result: ToolExecutionResult
     ) {
         runCatching {
+            val safeArgs = com.ansu.ai.accessibility.SensitiveDataRedactor.redactForLog(call.argsJson).take(500)
+            val rawOut = if (result.success) result.output else result.error.orEmpty()
+            val safeOut = com.ansu.ai.accessibility.SensitiveDataRedactor.redactForLog(rawOut).take(240)
             memoryRepository.logAudit(
                 AuditLogEntry(
                     id = "aud_${UUID.randomUUID().toString().replace("-", "").take(12)}",
                     requestId = requestId,
                     toolName = call.toolName,
-                    argsJson = call.argsJson.take(500),
+                    argsJson = safeArgs,
                     riskLevel = riskLevel,
                     approvalOutcome = approvalOutcome,
                     success = result.success,
-                    outputSummary = (if (result.success) result.output else result.error.orEmpty()).take(240)
+                    outputSummary = safeOut
                 )
             )
         }
@@ -740,7 +768,16 @@ class AgentOrchestrator(
         settings: AiSettings
     ): ScreenSnapshot? {
         val sc = screenController
-        val canUseVision = attachScreen && settings.provider != ProviderType.LOCAL_OFFLINE
+        val isLocalServer = settings.provider == ProviderType.OLLAMA
+        val visionSupported = com.ansu.ai.core.model.modelSupportsVision(
+            settings.provider,
+            settings.effectiveModel(settings.provider)
+        )
+        val consentGranted = isLocalServer || settings.allowRemoteScreenUpload
+        val canUseVision = attachScreen &&
+            settings.provider != ProviderType.LOCAL_OFFLINE &&
+            visionSupported &&
+            consentGranted
 
         val liveFrame = if (canUseVision) {
             val provider = screenCaptureProvider
@@ -913,6 +950,16 @@ class AgentOrchestrator(
             "browser_scroll"
         )
 
+        private val DIRECT_PAUSE_REGEX = Regex(
+            """^(?:ruko|pause(?:\s+karo|\s+task)?|hold\s+on|रुको)$"""
+        )
+        private val DIRECT_RESUME_REGEX = Regex(
+            """^(?:chalu\s+karo|resume(?:\s+karo|\s+task)?|aage\s+badho|continue|चालू\s+करो)$"""
+        )
+        private val DIRECT_STOP_REGEX = Regex(
+            """^(?:stop(?:\s+working|\s+karo|\s+task|\s+now)?|band\s+karo|cancel(?:\s+task)?|बंद\s+करो)$"""
+        )
+
         private val SCREEN_VISION_HINTS = listOf(
             "on my screen",
             "on screen",
@@ -921,7 +968,11 @@ class AgentOrchestrator(
             "what's this",
             "look at",
             "screenshot",
-            "see on my"
+            "see on my",
+            "screen pe kya",
+            "screen dekho",
+            "स्क्रीन पर",
+            "स्क्रीन देखो"
         )
     }
 }

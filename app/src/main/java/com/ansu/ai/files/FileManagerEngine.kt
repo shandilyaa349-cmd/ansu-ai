@@ -238,6 +238,54 @@ class FileManagerEngine(
             }
         }
 
+    override suspend fun searchDownloads(query: String, maxResults: Int): List<String> =
+        withContext(Dispatchers.IO) {
+            val needle = query.trim().lowercase()
+            val limit = maxResults.coerceIn(1, 50)
+            val results = mutableListOf<String>()
+            runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val projection = arrayOf(
+                        MediaStore.Downloads.DISPLAY_NAME,
+                        MediaStore.Downloads.RELATIVE_PATH,
+                        MediaStore.Downloads.SIZE
+                    )
+                    val selection = if (needle.isNotEmpty()) "${MediaStore.Downloads.DISPLAY_NAME} LIKE ?" else null
+                    val selectionArgs = if (needle.isNotEmpty()) arrayOf("%$needle%") else null
+                    context.contentResolver.query(
+                        MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                        projection,
+                        selection,
+                        selectionArgs,
+                        "${MediaStore.Downloads.DATE_MODIFIED} DESC"
+                    )?.use { cursor ->
+                        val nameIdx = cursor.getColumnIndex(MediaStore.Downloads.DISPLAY_NAME)
+                        val relIdx = cursor.getColumnIndex(MediaStore.Downloads.RELATIVE_PATH)
+                        val sizeIdx = cursor.getColumnIndex(MediaStore.Downloads.SIZE)
+                        while (cursor.moveToNext() && results.size < limit) {
+                            val name = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
+                            val rel = if (relIdx >= 0) cursor.getString(relIdx).orEmpty() else ""
+                            val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                            if (name.isNotBlank()) {
+                                results += "$rel$name (${size} B)"
+                            }
+                        }
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (downloadsDir.exists() && downloadsDir.isDirectory) {
+                        downloadsDir.listFiles()
+                            ?.filter { needle.isEmpty() || it.name.lowercase().contains(needle) }
+                            ?.sortedByDescending { it.lastModified() }
+                            ?.take(limit)
+                            ?.forEach { results += "Download/${it.name} (${it.length()} B)" }
+                    }
+                }
+            }
+            results
+        }
+
     /**
      * Saves a workspace file into the public Downloads/AnsuAI folder using MediaStore on API 29+
      * (no legacy storage permission required).

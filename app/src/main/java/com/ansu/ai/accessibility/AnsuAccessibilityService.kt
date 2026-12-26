@@ -24,6 +24,7 @@ import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.model.ScreenSnapshot
 import com.ansu.ai.core.model.UiNodeInfo
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -711,9 +712,15 @@ class AnsuAccessibilityService : AccessibilityService() {
             try {
                 val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
                     ?: return@withContext false
+                val previousClip = runCatching { clipboard.primaryClip }.getOrNull()
                 clipboard.setPrimaryClip(ClipData.newPlainText("ansu_input", text))
                 node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                val pasted = node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+                if (previousClip != null) {
+                    delay(120L)
+                    runCatching { clipboard.setPrimaryClip(previousClip) }
+                }
+                pasted
             } catch (t: Throwable) {
                 Log.w(TAG, "Clipboard paste fallback failed: ${t.message}")
                 false

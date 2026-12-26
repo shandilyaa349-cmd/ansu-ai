@@ -85,6 +85,7 @@ class FloatingOrbView(context: Context) : View(context) {
                 AssistantState.LISTENING -> 2.0f
                 AssistantState.SPEAKING -> 1.9f
                 AssistantState.AWAITING_APPROVAL -> 2.4f
+                AssistantState.SUCCESS -> 1.15f
                 AssistantState.ERROR -> 1.3f
                 AssistantState.IDLE -> 0.95f
             }
@@ -323,6 +324,10 @@ class FloatingOrbView(context: Context) : View(context) {
             AssistantState.AWAITING_APPROVAL -> {
                 drawRoundedEyes(canvas, cx, eyeCenterY - eyeR * 0.1f, eyeOffsetX, eyeR * 1.06f, eyeR * 1.12f, primaryColor, 0f)
                 drawBadgeExclamation(canvas, cx + podHalfW * 0.68f, cy - podHalfH * 0.68f, 7.2f * dp, primaryColor)
+            }
+            AssistantState.SUCCESS -> {
+                drawSmilingEyeArcs(canvas, cx, eyeCenterY + eyeR * 0.16f, eyeOffsetX, eyeR * 1.04f, primaryColor)
+                drawSubtleSmile(canvas, cx, visorCy + visorH * 0.45f, visorW * 0.30f, primaryColor)
             }
             AssistantState.ERROR -> {
                 drawErrorEyes(canvas, cx, eyeCenterY, eyeOffsetX, eyeR * 0.92f, primaryColor)
@@ -579,6 +584,7 @@ class FloatingOrbView(context: Context) : View(context) {
         AssistantState.ACTING -> Color.parseColor("#38BDF8")
         AssistantState.PAUSED -> Color.parseColor("#64748B")
         AssistantState.AWAITING_APPROVAL -> Color.parseColor("#F59E0B")
+        AssistantState.SUCCESS -> Color.parseColor("#10B981")
         AssistantState.ERROR -> Color.parseColor("#F43F5E")
     }
 
@@ -590,6 +596,7 @@ class FloatingOrbView(context: Context) : View(context) {
         AssistantState.ACTING -> Color.parseColor("#8B5CF6")
         AssistantState.PAUSED -> Color.parseColor("#22D3EE")
         AssistantState.AWAITING_APPROVAL -> Color.parseColor("#FBBF24")
+        AssistantState.SUCCESS -> Color.parseColor("#34D399")
         AssistantState.ERROR -> Color.parseColor("#FB7185")
     }
 

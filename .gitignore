@@ -28,3 +28,6 @@ app/build/
 captures/
 .externalNativeBuild/
 .cxx/
+
+# Local multi-agent teamwork scratch state
+.agents/

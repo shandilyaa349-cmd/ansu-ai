@@ -433,6 +433,7 @@ class SafetyGuardian {
             "file_list",
             "file_read",
             "file_search",
+            "file_search_downloads",
             "doc_list"
         )
 

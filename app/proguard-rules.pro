@@ -25,3 +25,15 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# Keep enum values/valueOf used by SettingsStore and Room mappers
+-keepclassmembers enum com.ansu.ai.core.model.** {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+# Suppress benign warnings from optional transitive annotations/coroutines/Compose
+-dontwarn java.lang.instrument.**
+-dontwarn javax.annotation.**
+-dontwarn kotlin.Metadata
+

@@ -140,6 +140,7 @@ fun AssistantOrb(
         AssistantState.SPEAKING -> AnsuColors.SignalMint
         AssistantState.PAUSED -> Color(0xFF64748B)
         AssistantState.AWAITING_APPROVAL -> AnsuColors.SignalAmber
+        AssistantState.SUCCESS -> AnsuColors.SignalMint
         AssistantState.ERROR -> AnsuColors.SignalRose
     }
 
@@ -151,6 +152,7 @@ fun AssistantOrb(
         AssistantState.SPEAKING -> AnsuColors.ElectricCyan
         AssistantState.PAUSED -> Color(0xFF67E8F9)
         AssistantState.AWAITING_APPROVAL -> Color(0xFFFBBF24)
+        AssistantState.SUCCESS -> AnsuColors.ElectricCyan
         AssistantState.ERROR -> Color(0xFFF97316)
     }
 
@@ -162,6 +164,7 @@ fun AssistantOrb(
         AssistantState.SPEAKING -> "Assistant speaking. Tap to interrupt."
         AssistantState.PAUSED -> "Assistant paused. Tap to resume or talk."
         AssistantState.AWAITING_APPROVAL -> "Approval required for next action."
+        AssistantState.SUCCESS -> "Task completed successfully."
         AssistantState.ERROR -> "Assistant error. Tap to retry with voice."
     }
 

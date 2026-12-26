@@ -89,6 +89,7 @@ interface VoiceController {
     fun speak(text: String, rate: Float = 1.0f, onDone: (() -> Unit)? = null)
     fun stopSpeaking()
     fun setLanguage(language: AssistantLanguage) {}
+    fun setListeningMode(mode: ListeningMode) {}
     fun release()
 }
 
@@ -169,6 +170,7 @@ interface FileManagerController {
     suspend fun deleteFile(relativePath: String): ToolExecutionResult
     suspend fun createDirectory(relativePath: String): ToolExecutionResult
     suspend fun searchFiles(query: String): List<WorkspaceFileInfo>
+    suspend fun searchDownloads(query: String, maxResults: Int = 20): List<String> = emptyList()
 }
 
 interface DocumentController {
@@ -189,6 +191,13 @@ interface DocumentController {
         slides: List<Pair<String, List<String>>>
     ): ToolExecutionResult
     suspend fun deleteDocument(relativePath: String): ToolExecutionResult
+    suspend fun saveToDownloads(relativePath: String): ToolExecutionResult = ToolExecutionResult(
+        callId = "",
+        toolName = "doc_download",
+        success = false,
+        error = "Export to Downloads is not supported by this controller."
+    )
+    suspend fun shareDocument(relativePath: String): Boolean = false
 }
 
 interface AgentOrchestratorApi {
@@ -207,6 +216,7 @@ interface AgentOrchestratorApi {
     fun resolveApproval(callId: String, approved: Boolean)
     fun pauseTask()
     fun resumeTask()
+    suspend fun resumeLastTask(sessionId: String = "default") {}
     fun injectCorrection(feedback: String)
     fun cancelCurrentTask()
     fun clearSteps()

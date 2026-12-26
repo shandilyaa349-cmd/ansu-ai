@@ -219,7 +219,7 @@ class DocumentStudioEngine(
     /**
      * Exports a generated document into `Downloads/AnsuAI` using MediaStore on API 29+.
      */
-    suspend fun saveToDownloads(relativePath: String): ToolExecutionResult =
+    override suspend fun saveToDownloads(relativePath: String): ToolExecutionResult =
         withContext(Dispatchers.IO) {
             mutex.withLock {
                 ensureDirLocked()

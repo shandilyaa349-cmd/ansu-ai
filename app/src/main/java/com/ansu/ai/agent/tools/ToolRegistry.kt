@@ -42,7 +42,7 @@ import java.util.concurrent.CopyOnWriteArrayList
  * Central registry and dispatcher for Ansu AI's typed tools across every agent role:
  * `SCREEN`, `PHONE`, `BROWSER`, `CODER`, `DOCS`, `MEMORY`, `FILES`, and `ORCHESTRATOR`.
  *
- * Registers 67 real tools by default and supports registering custom [ToolHandler]s.
+ * Registers 68 real tools by default and supports registering custom [ToolHandler]s.
  */
 class ToolRegistry(
     private val screenController: ScreenController? = null,
@@ -420,14 +420,20 @@ class ToolRegistry(
                     var h = args.floatVal("height") ?: 140f
 
                     val targetText = args.str("target_text")?.trim()
-                    if (!targetText.isNullOrBlank() && x == 0f && y == 0f && screenController != null) {
-                        val node = screenController.findNodes(targetText).firstOrNull()
-                        if (node != null) {
+                    if (!targetText.isNullOrBlank() && x == 0f && y == 0f) {
+                        val sc = screenController
+                            ?: return fail(call, "Screen controller unavailable to locate '$targetText'.")
+                        val node = sc.findNodes(targetText).firstOrNull()
+                            ?: return fail(call, "Could not find '$targetText' on the current screen.")
+                        if (kind == AnnotationKind.RECT) {
+                            x = node.left.toFloat()
+                            y = node.top.toFloat()
+                        } else {
                             x = node.centerX
                             y = node.centerY
-                            w = node.width.toFloat().coerceAtLeast(80f)
-                            h = node.height.toFloat().coerceAtLeast(60f)
                         }
+                        w = node.width.toFloat().coerceAtLeast(80f)
+                        h = node.height.toFloat().coerceAtLeast(60f)
                     }
 
                     val ann = OverlayAnnotation(
@@ -931,6 +937,17 @@ class ToolRegistry(
                             "- $marker${f.path}"
                         }
                         ok(call, "Found ${matches.size} match(es) for '$query':\n$lines")
+                    }
+                }
+
+                "file_search_downloads" -> {
+                    val query = args.str("query")?.trim().orEmpty()
+                    val maxResults = args.intVal("max_results")?.coerceIn(1, 50) ?: 20
+                    val matches = fm.searchDownloads(query, maxResults)
+                    if (matches.isEmpty()) {
+                        ok(call, if (query.isBlank()) "No downloaded files found." else "No downloaded files matched '$query'.")
+                    } else {
+                        ok(call, "Downloaded files (${matches.size}):\n" + matches.joinToString("\n") { "- $it" })
                     }
                 }
 
@@ -1662,6 +1679,15 @@ class ToolRegistry(
                 parametersJsonSchema = schema(
                     """"query":{"type":"string","description":"Search query."}""",
                     required = listOf("query")
+                )
+            ),
+            ToolDefinition(
+                name = "file_search_downloads",
+                description = "Search the user's Android Downloads folder (MediaStore on API 29+) for matching filenames.",
+                agentRole = AgentRole.FILES,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"query":{"type":"string","description":"Optional filename filter (blank lists recent downloads)."},"max_results":{"type":"integer","description":"Maximum results (1-50)."}"""
                 )
             )
         )

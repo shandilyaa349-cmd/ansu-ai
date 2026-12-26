@@ -1,5 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Exclude API keys and sensitive preferences from backup -->
+    <!-- Exclude API keys, preferences, Room database, and workspace files from cloud backup -->
     <exclude domain="sharedpref" path="ansu_settings.xml" />
+    <exclude domain="database" path="ansu_ai.db" />
+    <exclude domain="database" path="ansu_ai.db-shm" />
+    <exclude domain="database" path="ansu_ai.db-wal" />
+    <exclude domain="file" path="ansu_workspace/" />
+    <exclude domain="file" path="ansu_studio/" />
 </full-backup-content>

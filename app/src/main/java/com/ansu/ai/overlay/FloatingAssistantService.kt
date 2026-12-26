@@ -366,6 +366,7 @@ class FloatingAssistantService : Service(), OverlayController {
                 AssistantState.ACTING -> "Running action…"
                 AssistantState.PAUSED -> "Paused — tap Resume"
                 AssistantState.AWAITING_APPROVAL -> "Approval needed"
+                AssistantState.SUCCESS -> "Done"
                 AssistantState.ERROR -> "Needs attention"
             }
         }

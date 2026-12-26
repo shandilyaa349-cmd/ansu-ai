@@ -32,7 +32,6 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import java.io.IOException
-import java.net.URLEncoder
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -97,13 +96,13 @@ class GeminiClient(
         val baseUrl = settings.baseUrl.trim().ifBlank { ProviderType.GEMINI.defaultBaseUrl }.trimEnd('/')
         val rawModel = settings.model.trim().ifBlank { ProviderType.GEMINI.defaultModel }
         val model = rawModel.removePrefix("models/")
-        val encodedKey = URLEncoder.encode(apiKey, "UTF-8")
-        val url = "$baseUrl/models/$model:generateContent?key=$encodedKey"
+        val url = "$baseUrl/models/$model:generateContent"
 
         val requestBodyJson = buildRequestPayload(messages, tools)
         val request = Request.Builder()
             .url(url)
             .addHeader("Content-Type", "application/json")
+            .addHeader("x-goog-api-key", apiKey)
             .post(requestBodyJson.toString().toRequestBody(JSON_MEDIA_TYPE))
             .build()
 

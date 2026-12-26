@@ -45,7 +45,7 @@ class ToolRegistryTest {
         val registry = ToolRegistry()
         val defs = registry.allDefinitions()
 
-        assertEquals("Expected 67 registered tools", 67, defs.size)
+        assertEquals("Expected 68 registered tools", 68, defs.size)
 
         val names = defs.map { it.name }
         assertEquals("Tool names must be unique", names.size, names.toSet().size)
@@ -62,6 +62,7 @@ class ToolRegistryTest {
 
         val expectedNewTools = listOf(
             "file_list", "file_read", "file_write", "file_delete", "file_mkdir", "file_search",
+            "file_search_downloads",
             "configure_annotations", "set_action_speed", "minimize_assistant",
             "web_research",
             "doc_create_document", "doc_create_spreadsheet", "doc_create_presentation", "doc_list", "doc_delete"

@@ -13,7 +13,7 @@ import androidx.room.RoomDatabase
         WorkflowMacroEntity::class
     ],
     version = 1,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class AnsuDatabase : RoomDatabase() {
     abstract fun chatMessageDao(): ChatMessageDao
@@ -34,7 +34,6 @@ abstract class AnsuDatabase : RoomDatabase() {
                     AnsuDatabase::class.java,
                     DATABASE_NAME
                 )
-                    .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }
             }

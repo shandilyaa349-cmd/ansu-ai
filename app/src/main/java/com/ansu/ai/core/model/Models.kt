@@ -11,7 +11,18 @@ enum class AssistantState {
     ACTING,
     AWAITING_APPROVAL,
     PAUSED,
+    SUCCESS,
     ERROR
+}
+
+@Serializable
+enum class ListeningMode(
+    val displayName: String,
+    val description: String
+) {
+    PUSH_TO_TALK("Push to Talk", "Tap the mic or companion orb to speak each command"),
+    CONTINUOUS_CONVERSATION("Continuous", "Keep listening automatically between replies"),
+    HANDS_FREE_AFTER_REPLY("After Reply", "Resume listening automatically right after Ansu finishes speaking")
 }
 
 @Serializable
@@ -34,45 +45,203 @@ enum class ProviderType(
     val displayName: String,
     val defaultBaseUrl: String,
     val defaultModel: String,
-    val requiresApiKey: Boolean
+    val requiresApiKey: Boolean,
+    val supportsVision: Boolean = false,
+    val supportsTools: Boolean = false,
+    val supportsStreaming: Boolean = false,
+    val visionModel: String = "",
+    val presetModels: List<String> = emptyList(),
+    val rateLimitHint: String = ""
 ) {
     LOCAL_OFFLINE(
         displayName = "Offline Assistant",
         defaultBaseUrl = "",
         defaultModel = "ansu-local-router",
-        requiresApiKey = false
+        requiresApiKey = false,
+        supportsVision = false,
+        supportsTools = false,
+        supportsStreaming = false,
+        visionModel = "",
+        presetModels = listOf("ansu-local-router"),
+        rateLimitHint = "On-device, zero network limits"
     ),
     GEMINI(
         displayName = "Google Gemini",
         defaultBaseUrl = "https://generativelanguage.googleapis.com/v1beta",
-        defaultModel = "gemini-2.0-flash",
-        requiresApiKey = true
+        defaultModel = "gemini-3.5-flash-lite",
+        requiresApiKey = true,
+        supportsVision = true,
+        supportsTools = true,
+        supportsStreaming = true,
+        visionModel = "gemini-3.5-flash-lite",
+        presetModels = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash"
+        ),
+        rateLimitHint = "Free tier: ~5–15 RPM per GCP project (varies by model)"
     ),
     GROQ(
         displayName = "Groq",
         defaultBaseUrl = "https://api.groq.com/openai/v1",
-        defaultModel = "llama-3.3-70b-versatile",
-        requiresApiKey = true
+        defaultModel = "openai/gpt-oss-120b",
+        requiresApiKey = true,
+        supportsVision = false,
+        supportsTools = true,
+        supportsStreaming = true,
+        visionModel = "qwen/qwen3.8-27b",
+        presetModels = listOf(
+            "openai/gpt-oss-120b",
+            "openai/gpt-oss-20b",
+            "qwen/qwen3.8-27b"
+        ),
+        rateLimitHint = "Free tier (Dec 2026): 10 RPM / 100 RPD, 8K TPM"
     ),
     OPENROUTER(
         displayName = "OpenRouter",
         defaultBaseUrl = "https://openrouter.ai/api/v1",
-        defaultModel = "google/gemini-2.0-flash-exp:free",
-        requiresApiKey = true
+        defaultModel = "openrouter/free",
+        requiresApiKey = true,
+        supportsVision = true,
+        supportsTools = true,
+        supportsStreaming = true,
+        visionModel = "nvidia/nemotron-3.5-super-vl:free",
+        presetModels = listOf(
+            "openrouter/free",
+            "nvidia/nemotron-3.5-super-vl:free",
+            "google/gemma-4-31b-it:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free"
+        ),
+        rateLimitHint = "Free tier ($0): 20 RPM / 50 RPD (1,000 RPD after $10 credit)"
     ),
     OPENAI_COMPATIBLE(
         displayName = "OpenAI-Compatible",
         defaultBaseUrl = "https://api.openai.com/v1",
         defaultModel = "gpt-4o-mini",
-        requiresApiKey = true
+        requiresApiKey = true,
+        supportsVision = true,
+        supportsTools = true,
+        supportsStreaming = true,
+        visionModel = "gpt-4o-mini",
+        presetModels = listOf("gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"),
+        rateLimitHint = "Depends on your configured endpoint"
     ),
     OLLAMA(
         displayName = "Ollama (Local/LAN)",
         defaultBaseUrl = "http://127.0.0.1:11434",
         defaultModel = "llama3.2",
-        requiresApiKey = false
+        requiresApiKey = false,
+        supportsVision = false,
+        supportsTools = true,
+        supportsStreaming = true,
+        visionModel = "",
+        presetModels = listOf("llama3.2", "qwen2.5:7b", "deepseek-r1:7b", "llava"),
+        rateLimitHint = "Local/LAN server (no cloud quota)"
     )
 }
+
+private val NON_VISION_MODALITY_REGEX = Regex(
+    """(^|[-_/:.])(embedding|embeddings|embed|tts|transcribe|whisper|speech|audio|realtime|moderation|rerank|text-only|gpt-oss|live|claude-[12](?:\.\d+)?)($|[-_/:.\d])"""
+)
+
+private val VISION_TOKEN_REGEX = Regex(
+    """(^|[-_/:.])(vision|vl|vlm|llava|pixtral|mllama|qvq|4o|gpt-4\.(?:1|5)|gemini|gemma-4|claude|qwen3\.8-27b|qwen\d+(?:\.\d+)?vl)($|[-_/:.])"""
+)
+
+/**
+ * Determines whether the given [provider] + [model] pair accepts multimodal image input.
+ * Conservatively returns `false` for blank, offline, non-vision modalities, and unknown
+ * text-only models so image payloads are never sent blindly to incompatible endpoints.
+ */
+fun modelSupportsVision(provider: ProviderType, model: String): Boolean {
+    if (provider == ProviderType.LOCAL_OFFLINE) return false
+    val normalized = model.trim().lowercase()
+    if (normalized.isEmpty()) return false
+    if (normalized == "ansu-local-router") return false
+
+    // Reject explicit non-vision modalities (embeddings, TTS, transcription, live WS, text-only, gpt-oss).
+    if (NON_VISION_MODALITY_REGEX.containsMatchIn(normalized)) {
+        return false
+    }
+
+    // Check explicit vision-capable tokens with word boundaries before generic text-only prefixes.
+    if (normalized == "openrouter/free" || VISION_TOKEN_REGEX.containsMatchIn(normalized)) {
+        return true
+    }
+
+    return provider.visionModel.isNotBlank() && normalized == provider.visionModel.lowercase()
+}
+
+/**
+ * Transparently upgrades retired 2025/2026 free-tier model IDs to active replacements.
+ */
+fun migrateRetiredModel(provider: ProviderType, model: String): String {
+    val trimmed = model.trim()
+    if (trimmed.isEmpty()) return provider.defaultModel
+    return when (provider) {
+        ProviderType.GEMINI -> when (trimmed.lowercase()) {
+            "gemini-2.0-flash",
+            "gemini-2.0-flash-exp",
+            "gemini-1.5-flash" -> ProviderType.GEMINI.defaultModel
+            else -> trimmed
+        }
+        ProviderType.GROQ -> when (trimmed.lowercase()) {
+            "llama-3.3-70b-versatile",
+            "llama-4-scout-17b-16e-instruct",
+            "qwen3-32b" -> ProviderType.GROQ.defaultModel
+            else -> trimmed
+        }
+        ProviderType.OPENROUTER -> when (trimmed.lowercase()) {
+            "google/gemini-2.0-flash-exp:free",
+            "google/gemini-2.0-flash-thinking-exp:free" -> ProviderType.OPENROUTER.defaultModel
+            else -> trimmed
+        }
+        else -> trimmed
+    }
+}
+
+@Serializable
+data class ProviderHealth(
+    val provider: ProviderType,
+    val status: String = "UNKNOWN",
+    val lastLatencyMs: Long? = null,
+    val lastError: String? = null,
+    val rateLimitedUntilMs: Long = 0L,
+    val consecutiveFailures: Int = 0
+)
+
+@Serializable
+data class RuntimeMetricsSnapshot(
+    val appStartupMs: Long? = null,
+    val lastVoiceLatencyMs: Long? = null,
+    val lastLlmTtftMs: Long? = null,
+    val lastLlmTotalMs: Long? = null,
+    val lastCaptureMs: Long? = null,
+    val framesCaptured: Long = 0L,
+    val framesSkippedStatic: Long = 0L,
+    val lastActionMs: Long? = null,
+    val totalApiRequests: Long = 0L,
+    val totalApiErrors: Long = 0L,
+    val totalRateLimits: Long = 0L,
+    val providerHealth: Map<ProviderType, ProviderHealth> = emptyMap()
+)
+
+@Serializable
+data class StartupStepState(
+    val step: Int,
+    val title: String,
+    val status: String,
+    val detail: String,
+    val recoverableAction: String? = null
+)
+
+@Serializable
+data class TaskProgressItem(
+    val step: Int,
+    val tool: String,
+    val status: String,
+    val message: String,
+    val timestampMs: Long = System.currentTimeMillis()
+)
 
 @Serializable
 enum class AssistantLanguage(
@@ -106,13 +275,61 @@ data class AiSettings(
     val annotationBgColor: String = "#E60F1420",
     val annotationAccentColor: String = "#00E5FF",
     val language: AssistantLanguage = AssistantLanguage.AUTO_HINGLISH,
-    val manualTakeoverAutoPause: Boolean = true
+    val manualTakeoverAutoPause: Boolean = true,
+    val providerApiKeys: Map<ProviderType, String> = emptyMap(),
+    val providerModels: Map<ProviderType, String> = emptyMap(),
+    val providerBaseUrls: Map<ProviderType, String> = emptyMap(),
+    val fallbackEnabled: Boolean = true,
+    val fallbackOrder: List<ProviderType> = DEFAULT_FALLBACK_ORDER,
+    val allowRemoteScreenUpload: Boolean = false,
+    val listeningMode: ListeningMode = ListeningMode.PUSH_TO_TALK,
+    val lastTaskCheckpoint: String = "",
+    val activeNetworkMode: String = "AUTO"
 ) {
+    /**
+     * Returns the API key strictly scoped to [target], never leaking another provider's key.
+     */
+    fun effectiveApiKey(target: ProviderType = provider): String {
+        if (target == ProviderType.LOCAL_OFFLINE) return ""
+        val perProvider = providerApiKeys[target]
+        if (perProvider != null) return perProvider.trim()
+        return if (target == provider) apiKey.trim() else ""
+    }
+
+    /**
+     * Returns the active (and retired-model-migrated) model ID for [target].
+     */
+    fun effectiveModel(target: ProviderType = provider): String {
+        val perProvider = providerModels[target]?.trim()
+        if (!perProvider.isNullOrEmpty()) return migrateRetiredModel(target, perProvider)
+        if (target == provider && model.isNotBlank()) return migrateRetiredModel(target, model)
+        return target.defaultModel
+    }
+
+    /**
+     * Returns the base URL strictly scoped to [target].
+     */
+    fun effectiveBaseUrl(target: ProviderType = provider): String {
+        if (target == ProviderType.LOCAL_OFFLINE) return ""
+        val perProvider = providerBaseUrls[target]?.trim()
+        if (!perProvider.isNullOrEmpty()) return perProvider
+        if (target == provider && baseUrl.isNotBlank()) return baseUrl.trim()
+        return target.defaultBaseUrl
+    }
+
     companion object {
         const val DEFAULT_SYSTEM_PERSONA =
             "You are Ansu, a fast, helpful, safety-aware Android AI assistant. " +
                 "You can inspect the screen, operate apps, browse the web, build code projects, " +
                 "remember user preferences, and answer clearly and concisely. Always verify risky actions before executing."
+
+        val DEFAULT_FALLBACK_ORDER: List<ProviderType> = listOf(
+            ProviderType.GEMINI,
+            ProviderType.GROQ,
+            ProviderType.OPENROUTER,
+            ProviderType.OLLAMA,
+            ProviderType.LOCAL_OFFLINE
+        )
     }
 }
 

@@ -627,21 +627,24 @@ class AgentBrowserEngine(
             val limit = maxResults.coerceIn(1, 15)
             val encoded = URLEncoder.encode(trimmed, "UTF-8")
             val searchUrl = "https://html.duckduckgo.com/html/?q=$encoded"
-            try {
-                val request = Request.Builder()
-                    .url(searchUrl)
-                    .header("User-Agent", HEADLESS_USER_AGENT)
-                    .header("Accept", "text/html,application/xhtml+xml")
-                    .header("Accept-Language", "en-IN,hi-IN;q=0.9,en-US;q=0.8,en;q=0.7")
-                    .build()
+            val request = Request.Builder()
+                .url(searchUrl)
+                .header("User-Agent", HEADLESS_USER_AGENT)
+                .header("Accept", "text/html,application/xhtml+xml")
+                .header("Accept-Language", "en-IN,hi-IN;q=0.9,en-US;q=0.8,en;q=0.7")
+                .build()
 
-                httpClient.newCall(request).execute().use { response ->
-                    if (!response.isSuccessful) return@withContext emptyList()
-                    val html = response.body?.string().orEmpty()
-                    parseDuckDuckGoResults(html, limit)
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw java.io.IOException("Web research request failed (HTTP ${response.code}).")
                 }
-            } catch (_: Exception) {
-                emptyList()
+                val html = response.body?.string().orEmpty()
+                if (html.contains("anomaly-modal", ignoreCase = true) ||
+                    html.contains("bots use DuckDuckGo", ignoreCase = true)
+                ) {
+                    throw java.io.IOException("Search provider temporarily requested human verification.")
+                }
+                parseDuckDuckGoResults(html, limit)
             }
         }
 

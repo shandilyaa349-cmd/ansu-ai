@@ -89,18 +89,7 @@ private fun providerHint(provider: ProviderType): String = when (provider) {
     ProviderType.OPENAI_COMPATIBLE -> "Works with Together, Fireworks, DeepSeek, LM Studio, or any OpenAI-compatible endpoint."
 }
 
-private fun modelPresetsFor(provider: ProviderType): List<String> = when (provider) {
-    ProviderType.LOCAL_OFFLINE -> listOf("ansu-local-router")
-    ProviderType.GEMINI -> listOf("gemini-2.0-flash", "gemini-2.5-flash", "gemini-1.5-flash")
-    ProviderType.GROQ -> listOf("llama-3.3-70b-versatile", "llama-3.1-8b-instant", "qwen-qwq-32b")
-    ProviderType.OPENROUTER -> listOf(
-        "google/gemini-2.0-flash-exp:free",
-        "meta-llama/llama-3.3-70b-instruct:free",
-        "deepseek/deepseek-r1:free"
-    )
-    ProviderType.OLLAMA -> listOf("llama3.2", "qwen2.5:7b", "deepseek-r1:7b")
-    ProviderType.OPENAI_COMPATIBLE -> listOf("gpt-4o-mini", "gpt-4.1-mini", "deepseek-chat")
-}
+private fun modelPresetsFor(provider: ProviderType): List<String> = provider.presetModels
 
 private fun autonomyDescription(mode: AutonomyMode): String = when (mode) {
     AutonomyMode.ASK_ALWAYS -> "Ask for confirmation before every mutating phone, browser, or code action."
@@ -183,8 +172,9 @@ fun SettingsScreen(
                                 testResult = null
                                 draft = draft.copy(
                                     provider = provider,
-                                    baseUrl = provider.defaultBaseUrl,
-                                    model = provider.defaultModel
+                                    apiKey = draft.effectiveApiKey(provider),
+                                    baseUrl = draft.effectiveBaseUrl(provider),
+                                    model = draft.effectiveModel(provider)
                                 )
                             },
                             label = { Text(provider.displayName, style = MaterialTheme.typography.labelMedium) },
@@ -520,6 +510,12 @@ fun SettingsScreen(
                     subtitle = "Automatically inspect the screen after every AI tap, scroll, or app switch",
                     checked = draft.continuousScreenWatch,
                     onCheckedChange = { draft = draft.copy(continuousScreenWatch = it) }
+                )
+                ToggleRow(
+                    title = "Allow Cloud Screen Upload (Vision)",
+                    subtitle = "Off by default for privacy. When enabled, redacted screen snapshots may be sent to vision-capable cloud models (never to text-only models).",
+                    checked = draft.allowRemoteScreenUpload,
+                    onCheckedChange = { draft = draft.copy(allowRemoteScreenUpload = it) }
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Row(

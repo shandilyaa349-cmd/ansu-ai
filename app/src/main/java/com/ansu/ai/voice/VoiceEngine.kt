@@ -602,11 +602,11 @@ class VoiceEngine(private val context: Context) : VoiceController {
         for (candidate in fallbacks) {
             val result = runCatching { engine.setLanguage(candidate) }.getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
             if (result != TextToSpeech.LANG_MISSING_DATA && result != TextToSpeech.LANG_NOT_SUPPORTED) {
-                lastTtsLocaleTag = tag
+                lastTtsLocaleTag = candidate.toLanguageTag()
                 return
             }
         }
-        lastTtsLocaleTag = tag
+        lastTtsLocaleTag = null
     }
 
     private fun flushPreInitQueue() {

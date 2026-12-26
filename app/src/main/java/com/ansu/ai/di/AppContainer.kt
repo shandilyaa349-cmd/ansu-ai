@@ -21,6 +21,7 @@ import com.ansu.ai.core.model.OverlayController
 import com.ansu.ai.core.model.PermissionStatus
 import com.ansu.ai.core.model.ScreenCaptureProvider
 import com.ansu.ai.core.model.ScreenController
+import com.ansu.ai.core.model.VoiceSessionState
 import com.ansu.ai.core.settings.SettingsStore
 import com.ansu.ai.data.db.AnsuDatabase
 import com.ansu.ai.data.repository.MemoryRepositoryImpl
@@ -65,7 +66,14 @@ class AppContainer(context: Context) {
 
     val screenController: ScreenController = AnsuAccessibilityService.controller
     val screenCaptureProvider: ScreenCaptureProvider = ScreenCaptureService.holder
-    val phoneExecutor: PhoneToolsExecutor = PhoneToolsExecutor(appContext)
+    val phoneExecutor: PhoneToolsExecutor = PhoneToolsExecutor(
+        context = appContext,
+        foregroundPackageVerifier = {
+            if (ScreenControllerHolder.isConnected.value) {
+                ScreenControllerHolder.foregroundPackage.value.ifBlank { null }
+            } else null
+        }
+    )
     val permissionChecker: PermissionChecker = PermissionChecker(appContext)
 
     val voiceEngine: VoiceEngine = VoiceEngine(appContext)
@@ -333,37 +341,52 @@ class AppContainer(context: Context) {
             }
         }
 
-        // Reflect voice listening / speaking states when orchestrator is idle.
+        // Reflect explicit voice session states when orchestrator is idle.
         scope.launch {
-            voiceEngine.isListening.collect { listening ->
-                if (listening && !orchestrator.isRunning.value && !orchestrator.isPaused.value) {
-                    OverlayBridge.updateState(AssistantState.LISTENING, "Listening...")
-                } else if (!listening && !voiceEngine.isSpeaking.value &&
-                    OverlayBridge.assistantState.value == AssistantState.LISTENING &&
-                    !orchestrator.isRunning.value && !orchestrator.isPaused.value
-                ) {
-                    OverlayBridge.updateState(AssistantState.IDLE, null)
+            voiceEngine.sessionState.collect { sessionState ->
+                if (orchestrator.isRunning.value || orchestrator.isPaused.value) return@collect
+                when (sessionState) {
+                    VoiceSessionState.LISTENING -> {
+                        OverlayBridge.updateState(AssistantState.LISTENING, "Listening...")
+                    }
+                    VoiceSessionState.PROCESSING -> {
+                        val partial = voiceEngine.partialTranscript.value.trim()
+                        OverlayBridge.updateState(
+                            AssistantState.THINKING,
+                            partial.ifEmpty { "Processing..." }
+                        )
+                    }
+                    VoiceSessionState.SPEAKING -> {
+                        OverlayBridge.updateState(AssistantState.SPEAKING, "Speaking...")
+                    }
+                    VoiceSessionState.STOPPED -> {
+                        OverlayBridge.updateState(AssistantState.IDLE, "Stopped")
+                    }
+                    VoiceSessionState.ERROR -> {
+                        val err = voiceEngine.lastError.value?.takeIf { it.isNotBlank() }
+                            ?: "Voice recognition error"
+                        OverlayBridge.updateState(AssistantState.ERROR, err)
+                    }
+                    VoiceSessionState.IDLE -> {
+                        val current = OverlayBridge.assistantState.value
+                        if (current == AssistantState.LISTENING ||
+                            current == AssistantState.SPEAKING ||
+                            current == AssistantState.THINKING
+                        ) {
+                            OverlayBridge.updateState(AssistantState.IDLE, null)
+                        }
+                    }
                 }
             }
         }
 
-        scope.launch {
-            voiceEngine.isSpeaking.collect { speaking ->
-                if (speaking && !orchestrator.isRunning.value && !orchestrator.isPaused.value) {
-                    OverlayBridge.updateState(AssistantState.SPEAKING, "Speaking...")
-                } else if (!speaking && !voiceEngine.isListening.value &&
-                    OverlayBridge.assistantState.value == AssistantState.SPEAKING &&
-                    !orchestrator.isRunning.value && !orchestrator.isPaused.value
-                ) {
-                    OverlayBridge.updateState(AssistantState.IDLE, null)
-                }
-            }
-        }
-
-        // Mirror partial speech transcripts to subtitle.
+        // Mirror partial speech transcripts to subtitle during listening and processing.
         scope.launch {
             voiceEngine.partialTranscript.collect { partial ->
-                if (partial.isNotBlank() && voiceEngine.isListening.value) {
+                val state = voiceEngine.sessionState.value
+                if (partial.isNotBlank() &&
+                    (state == VoiceSessionState.LISTENING || state == VoiceSessionState.PROCESSING)
+                ) {
                     OverlayBridge.updateSubtitle(partial)
                 }
             }
@@ -422,14 +445,15 @@ class AppContainer(context: Context) {
 
     fun toggleVoiceInteraction() {
         val currentState = orchestrator.state.value
+        val voiceState = voiceEngine.sessionState.value
         when {
-            voiceEngine.isListening.value -> {
+            voiceState == VoiceSessionState.LISTENING || voiceState == VoiceSessionState.PROCESSING -> {
                 voiceEngine.stopListening()
                 if (!orchestrator.isRunning.value && !orchestrator.isPaused.value) {
-                    OverlayBridge.updateState(AssistantState.IDLE, null)
+                    OverlayBridge.updateState(AssistantState.IDLE, "Stopped")
                 }
             }
-            voiceEngine.isSpeaking.value ||
+            voiceState == VoiceSessionState.SPEAKING ||
                 currentState == AssistantState.THINKING ||
                 currentState == AssistantState.ACTING -> {
                 // Barge-in: stop speech/task and begin listening immediately.
@@ -443,7 +467,9 @@ class AppContainer(context: Context) {
 
     private fun startVoiceCapture() {
         if (!permissionChecker.isMicrophoneGranted()) {
-            notifyUser("Microphone permission is required for voice commands.")
+            val msg = "Microphone permission is required for voice commands."
+            OverlayBridge.updateState(AssistantState.ERROR, msg)
+            notifyUser(msg)
             _selectedTab.value = MainTab.SETUP
             return
         }
@@ -457,7 +483,7 @@ class AppContainer(context: Context) {
                 }
             },
             onError = { message ->
-                OverlayBridge.updateState(AssistantState.IDLE, message)
+                OverlayBridge.updateState(AssistantState.ERROR, message)
                 notifyUser(message)
             }
         )

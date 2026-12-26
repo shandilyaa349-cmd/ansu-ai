@@ -172,6 +172,7 @@ class AgentOrchestrator(
         _isPaused.value = true
         voiceController?.stopSpeaking()
         voiceController?.stopListening()
+        overlayController?.clearAnnotations()
         setState(AssistantState.PAUSED, "Paused — tap Resume to continue")
         activeRequestId.get()?.let { reqId ->
             emitStep(reqId, AgentRole.ORCHESTRATOR, "Paused", "Waiting for resume or live correction.", StepStatus.PENDING)
@@ -187,6 +188,7 @@ class AgentOrchestrator(
         _isPaused.value = true
         voiceController?.stopSpeaking()
         voiceController?.stopListening()
+        overlayController?.clearAnnotations()
         setState(AssistantState.PAUSED, reason)
         activeRequestId.get()?.let { reqId ->
             emitStep(reqId, AgentRole.ORCHESTRATOR, "Manual takeover", reason, StepStatus.AWAITING_APPROVAL)
@@ -228,6 +230,7 @@ class AgentOrchestrator(
         voiceController?.stopSpeaking()
         safetyGuardian.cancelAllPending()
         overlayController?.hideApprovalCard()
+        overlayController?.clearAnnotations()
         activeJob?.cancel()
         activeJob = null
         _isRunning.value = false
@@ -280,14 +283,20 @@ class AgentOrchestrator(
                     // Persist user message & auto-memory asynchronously so action dispatch starts right away.
                     persistUserContextAsync(userText, sessionId, settings)
 
-                    val fastReply = executeLocalRoute(fastRoute, settings, activePackage, effectiveMode, requestId)
+                    val (fastReply, anyFailed) = executeLocalRoute(fastRoute, settings, activePackage, effectiveMode, requestId)
                     if (!isActive(requestId)) return
 
-                    val cleanReply = fastReply.trim().ifBlank { "Done." }
+                    val cleanReply = fastReply.trim().ifBlank { if (anyFailed) "Action failed." else "Done." }
                     persistAssistantMessageAsync(cleanReply, sessionId)
-                    emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
-                    _events.emit(AgentEvent.Completed(requestId, cleanReply))
-                    speakIfEnabled(cleanReply, settings, requestId)
+                    if (anyFailed) {
+                        emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.FAILED)
+                        _events.emit(AgentEvent.ErrorEvent(cleanReply, requestId))
+                        setState(AssistantState.ERROR, cleanReply.take(80))
+                    } else {
+                        emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
+                        _events.emit(AgentEvent.Completed(requestId, cleanReply))
+                        speakIfEnabled(cleanReply, settings, requestId)
+                    }
                     return
                 }
             }
@@ -355,7 +364,7 @@ class AgentOrchestrator(
             )
 
             // Execute either offline router or live LLM tool-calling loop.
-            val finalResponse = if (useOffline) {
+            val (finalResponse, anyFailed) = if (useOffline) {
                 runOfflineFlow(userText, settings, snapshot, effectiveMode, requestId)
             } else {
                 runLlmLoop(userText, recentMessages, recalledMemories, snapshot, settings, attachScreen, effectiveMode, requestId)
@@ -363,7 +372,7 @@ class AgentOrchestrator(
 
             if (!isActive(requestId)) return
 
-            val cleanReply = finalResponse.trim().ifBlank { "Done." }
+            val cleanReply = finalResponse.trim().ifBlank { if (anyFailed) "Action failed." else "Done." }
             memoryRepository.addMessage(
                 ChatMessage(
                     id = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}",
@@ -373,9 +382,15 @@ class AgentOrchestrator(
                 )
             )
 
-            emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
-            _events.emit(AgentEvent.Completed(requestId, cleanReply))
-            speakIfEnabled(cleanReply, settings, requestId)
+            if (anyFailed) {
+                emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.FAILED)
+                _events.emit(AgentEvent.ErrorEvent(cleanReply, requestId))
+                setState(AssistantState.ERROR, cleanReply.take(80))
+            } else {
+                emitStep(requestId, AgentRole.ORCHESTRATOR, "Verify", cleanReply.take(120), StepStatus.DONE)
+                _events.emit(AgentEvent.Completed(requestId, cleanReply))
+                speakIfEnabled(cleanReply, settings, requestId)
+            }
         } catch (_: CancellationException) {
             if (activeRequestId.get() == requestId) {
                 setState(AssistantState.IDLE)
@@ -447,7 +462,7 @@ class AgentOrchestrator(
         activePackage: String,
         effectiveMode: ExecutionSpeedMode,
         requestId: String
-    ): String {
+    ): Pair<String, Boolean> {
         route.suggestedTab?.let { _events.emit(AgentEvent.NavigateTab(it)) }
         emitStep(
             requestId,
@@ -462,7 +477,7 @@ class AgentOrchestrator(
 
         for (call in route.toolCalls) {
             awaitIfPaused(requestId)
-            if (!isActive(requestId)) return ""
+            if (!isActive(requestId)) return "" to false
             val result = executeWithSafety(call, settings, activePackage, requestId)
             if (result.success) {
                 if (result.output.isNotBlank()) outcomes.add(result.output)
@@ -481,7 +496,7 @@ class AgentOrchestrator(
             else -> outcomes.joinToString("\n")
         }
         _events.emit(AgentEvent.AssistantToken(requestId, combined))
-        return combined
+        return combined to anyFailedOrBlocked
     }
 
     private suspend fun runOfflineFlow(
@@ -490,7 +505,7 @@ class AgentOrchestrator(
         snapshot: ScreenSnapshot?,
         effectiveMode: ExecutionSpeedMode,
         requestId: String
-    ): String {
+    ): Pair<String, Boolean> {
         val route = localRouter.route(userText, requestId)
         if (route.toolCalls.isEmpty()) {
             route.suggestedTab?.let { _events.emit(AgentEvent.NavigateTab(it)) }
@@ -502,7 +517,7 @@ class AgentOrchestrator(
             }
             val text = base + keyHint
             _events.emit(AgentEvent.AssistantToken(requestId, text))
-            return text
+            return text to false
         }
         return executeLocalRoute(route, settings, snapshot?.packageName.orEmpty(), effectiveMode, requestId)
     }
@@ -516,7 +531,7 @@ class AgentOrchestrator(
         attachScreen: Boolean,
         effectiveMode: ExecutionSpeedMode,
         requestId: String
-    ): String {
+    ): Pair<String, Boolean> {
         val systemPrompt = buildSystemPrompt(settings, memories, snapshot, effectiveMode)
         val conversation = mutableListOf<LlmChatMessage>()
         conversation.add(LlmChatMessage(role = "system", content = systemPrompt))
@@ -568,7 +583,7 @@ class AgentOrchestrator(
 
         for (stepIndex in 1..maxSteps) {
             awaitIfPaused(requestId)
-            if (!isActive(requestId)) return ""
+            if (!isActive(requestId)) return "" to false
 
             // Drain any live mid-task user corrections before calling the model.
             drainCorrectionsInto(conversation)
@@ -583,7 +598,7 @@ class AgentOrchestrator(
             val response = callLlmWithRetry(conversation, definitions, settings, requestId) {
                 emittedViaCallback = true
             }
-            if (!isActive(requestId)) return ""
+            if (!isActive(requestId)) return "" to false
 
             if (response.text.isNotBlank()) {
                 lastText = response.text
@@ -597,7 +612,7 @@ class AgentOrchestrator(
                     drainCorrectionsInto(conversation)
                     continue
                 }
-                return response.text.ifBlank { lastText }
+                return response.text.ifBlank { lastText } to false
             }
 
             val normalizedCalls = response.toolCalls.map { it.copy(requestId = requestId) }
@@ -618,7 +633,7 @@ class AgentOrchestrator(
 
             for (call in normalizedCalls) {
                 awaitIfPaused(requestId)
-                if (!isActive(requestId)) return ""
+                if (!isActive(requestId)) return "" to false
 
                 val previousScreenHash = lastScreenHash
                 val result = executeWithSafety(call, settings, activePackage, requestId)
@@ -644,7 +659,7 @@ class AgentOrchestrator(
                 if (isMutatingScreen) {
                     delay(settleDelayMs(effectiveMode, settings.actionSpeed))
                     awaitIfPaused(requestId)
-                    if (!isActive(requestId)) return ""
+                    if (!isActive(requestId)) return "" to false
 
                     if (settings.continuousScreenWatch) {
                         val updatedSnap = captureContextSnapshot(useVision, settings)
@@ -694,7 +709,7 @@ class AgentOrchestrator(
                     } else if (consecutiveStuckCount >= 3) {
                         val msg = "I stopped because '${call.toolName}' got stuck (failed or did not change the screen 3 times in a row). Tell me how you'd like to proceed."
                         emitStep(requestId, AgentRole.ORCHESTRATOR, "Stuck-loop stop", msg, StepStatus.FAILED)
-                        return msg
+                        return msg to true
                     }
                 } else {
                     lastStuckSignature = null
@@ -703,9 +718,10 @@ class AgentOrchestrator(
             }
         }
 
+        val incomplete = lastText.isBlank()
         return lastText.ifBlank {
             "I reached the maximum number of steps ($maxSteps) for this task. Here's where I stopped — ask me to continue if needed."
-        }
+        } to incomplete
     }
 
     private fun drainCorrectionsInto(conversation: MutableList<LlmChatMessage>) {

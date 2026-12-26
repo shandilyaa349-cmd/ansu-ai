@@ -465,7 +465,7 @@ class OpenAiCompatClient(
         val model = settings.model.trim().ifBlank { activeProvider.defaultModel }
         val isNvidia = isNvidiaEndpoint(activeProvider, url)
         val reasoningEffort = resolveReasoningEffort(activeProvider, url, model)
-        val useStream = !forceNonStream && onToken != null && tools.isEmpty()
+        val useStream = !forceNonStream && onToken != null
         val payload = buildRequestPayload(
             messages = messages,
             tools = tools,
@@ -538,9 +538,13 @@ class OpenAiCompatClient(
                         }
                         throw ex
                     }
-                    val parsed = if (result.streamedText.isNotEmpty() || result.reasoningContent.isNotEmpty()) {
+                    val parsed = if (result.streamedText.isNotEmpty() ||
+                        result.reasoningContent.isNotEmpty() ||
+                        result.streamedToolCalls.isNotEmpty()
+                    ) {
                         LlmResponse(
                             text = result.streamedText.trim(),
+                            toolCalls = result.streamedToolCalls,
                             providerUsed = activeProvider,
                             modelUsed = model,
                             reasoningContent = result.reasoningContent.trim().ifEmpty { null }
@@ -1037,17 +1041,58 @@ class MultiProviderLlmClient(
     }
 }
 
+internal data class OpenAiToolCallDelta(
+    val index: Int,
+    val id: String = "",
+    val name: String = "",
+    val argumentsFragment: String = ""
+)
+
 internal data class OpenAiSseDelta(
     val content: String = "",
-    val reasoningContent: String = ""
+    val reasoningContent: String = "",
+    val toolCallDeltas: List<OpenAiToolCallDelta> = emptyList()
 )
+
+private class OpenAiToolCallAccumulator {
+    private class BuilderState(
+        var id: String = "",
+        val name: StringBuilder = StringBuilder(),
+        val args: StringBuilder = StringBuilder()
+    )
+
+    private val entries = java.util.TreeMap<Int, BuilderState>()
+
+    fun add(deltas: List<OpenAiToolCallDelta>) {
+        for (d in deltas) {
+            val state = entries.getOrPut(d.index) { BuilderState() }
+            if (d.id.isNotBlank()) state.id = d.id
+            if (d.name.isNotEmpty()) state.name.append(d.name)
+            if (d.argumentsFragment.isNotEmpty()) state.args.append(d.argumentsFragment)
+        }
+    }
+
+    fun build(): List<ToolCallRequest> = entries.values.mapNotNull { state ->
+        val name = state.name.toString().trim()
+        if (name.isEmpty()) return@mapNotNull null
+        val id = state.id.ifBlank { "oai_${UUID.randomUUID().toString().replace("-", "").take(12)}" }
+        val argsJson = state.args.toString().trim().ifEmpty { "{}" }
+        ToolCallRequest(
+            callId = id,
+            requestId = "",
+            toolName = name,
+            argsJson = argsJson
+        )
+    }
+}
 
 private data class SseStreamResult(
     val statusCode: Int,
     val retryAfterMs: Long,
     val streamedText: String,
     val rawBody: String,
-    val reasoningContent: String = ""
+    val reasoningContent: String = "",
+    val streamedToolCalls: List<ToolCallRequest> = emptyList()
 )
 
 private suspend fun executeRequest(
@@ -1125,6 +1170,7 @@ private suspend fun executeStreamingRequest(
 
                 val accumulated = StringBuilder()
                 val accumulatedReasoning = StringBuilder()
+                val toolAccumulator = OpenAiToolCallAccumulator()
                 val rawFallback = StringBuilder()
                 var ttftRecorded = false
 
@@ -1143,6 +1189,9 @@ private suspend fun executeStreamingRequest(
                                         extractDeltaParts != null -> extractDeltaParts(data)
                                         extractDelta != null -> OpenAiSseDelta(content = extractDelta(data))
                                         else -> OpenAiSseDelta()
+                                    }
+                                    if (parts.toolCallDeltas.isNotEmpty()) {
+                                        toolAccumulator.add(parts.toolCallDeltas)
                                     }
                                     if (parts.reasoningContent.isNotEmpty()) {
                                         accumulatedReasoning.append(parts.reasoningContent)
@@ -1165,14 +1214,21 @@ private suspend fun executeStreamingRequest(
                     }
                 } catch (e: IOException) {
                     if (cont.isActive) {
-                        if (accumulated.isNotEmpty() || accumulatedReasoning.isNotEmpty()) {
+                        val builtTools = toolAccumulator.build()
+                        val hasIncompleteToolCall = builtTools.any { tool ->
+                            runCatching { llmJson.parseToJsonElement(tool.argsJson) }.isFailure
+                        }
+                        if (!hasIncompleteToolCall &&
+                            (accumulated.isNotEmpty() || accumulatedReasoning.isNotEmpty() || builtTools.isNotEmpty())
+                        ) {
                             cont.resume(
                                 SseStreamResult(
                                     statusCode = res.code,
                                     retryAfterMs = retryAfterMs,
                                     streamedText = accumulated.toString(),
                                     rawBody = rawFallback.toString(),
-                                    reasoningContent = accumulatedReasoning.toString()
+                                    reasoningContent = accumulatedReasoning.toString(),
+                                    streamedToolCalls = builtTools
                                 )
                             )
                         } else {
@@ -1189,7 +1245,8 @@ private suspend fun executeStreamingRequest(
                             retryAfterMs = retryAfterMs,
                             streamedText = accumulated.toString(),
                             rawBody = rawFallback.toString(),
-                            reasoningContent = accumulatedReasoning.toString()
+                            reasoningContent = accumulatedReasoning.toString(),
+                            streamedToolCalls = toolAccumulator.build()
                         )
                     )
                 }
@@ -1226,9 +1283,20 @@ internal fun extractOpenAiSseDeltaParts(data: String): OpenAiSseDelta = runCatch
         else -> ""
     }
 
+    val toolDeltas = deltaObj["tool_calls"]?.jsonArray.orEmpty().mapIndexedNotNull { fallbackIdx, item ->
+        val obj = item as? JsonObject ?: return@mapIndexedNotNull null
+        val index = obj["index"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: fallbackIdx
+        val id = obj["id"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        val fn = obj["function"] as? JsonObject
+        val name = fn?.get("name")?.jsonPrimitive?.contentOrNull.orEmpty()
+        val argsFrag = fn?.get("arguments")?.jsonPrimitive?.contentOrNull.orEmpty()
+        if (id.isEmpty() && name.isEmpty() && argsFrag.isEmpty()) null
+        else OpenAiToolCallDelta(index = index, id = id, name = name, argumentsFragment = argsFrag)
+    }
+
     val content = extractField("content")
     val reasoning = extractField("reasoning_content").ifEmpty { extractField("reasoning") }
-    OpenAiSseDelta(content = content, reasoningContent = reasoning)
+    OpenAiSseDelta(content = content, reasoningContent = reasoning, toolCallDeltas = toolDeltas)
 }.getOrDefault(OpenAiSseDelta())
 
 internal fun extractOpenAiSseDelta(data: String): String = extractOpenAiSseDeltaParts(data).content

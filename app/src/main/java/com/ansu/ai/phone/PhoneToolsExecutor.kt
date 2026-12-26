@@ -33,7 +33,10 @@ import kotlin.math.roundToInt
  * Executes real Android phone actions (app launching, URLs, alarms/timers, calls,
  * SMS, email, flashlight, volume, clipboard, battery/device status, system settings, sharing, Termux).
  */
-class PhoneToolsExecutor(private val context: Context) : PhoneExecutor {
+class PhoneToolsExecutor(
+    private val context: Context,
+    private val foregroundPackageVerifier: (suspend () -> String?)? = null
+) : PhoneExecutor {
 
     private val packageManager: PackageManager get() = context.packageManager
 
@@ -46,10 +49,10 @@ class PhoneToolsExecutor(private val context: Context) : PhoneExecutor {
         // 1. Direct package name match
         val directIntent = packageManager.getLaunchIntentForPackage(raw)
         if (directIntent != null) {
-            return startActivitySafe(
+            return launchAndVerifyApp(
                 intent = directIntent,
-                toolName = "open_app",
-                successMessage = "Opened $raw"
+                label = raw,
+                expectedPackage = raw
             )
         }
 
@@ -60,10 +63,10 @@ class PhoneToolsExecutor(private val context: Context) : PhoneExecutor {
         for (pkg in aliasPackages) {
             val intent = packageManager.getLaunchIntentForPackage(pkg)
             if (intent != null) {
-                return startActivitySafe(
+                return launchAndVerifyApp(
                     intent = intent,
-                    toolName = "open_app",
-                    successMessage = "Opened $raw ($pkg)"
+                    label = raw,
+                    expectedPackage = pkg
                 )
             }
         }
@@ -75,11 +78,10 @@ class PhoneToolsExecutor(private val context: Context) : PhoneExecutor {
             val (label, pkg) = matched
             val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
             if (launchIntent != null) {
-                return startActivitySafe(
+                return launchAndVerifyApp(
                     intent = launchIntent,
-                    toolName = "open_app",
-                    successMessage = "Opened $label ($pkg)",
-                    artifacts = mapOf("appLabel" to label, "packageName" to pkg)
+                    label = label,
+                    expectedPackage = pkg
                 )
             }
         }
@@ -90,11 +92,59 @@ class PhoneToolsExecutor(private val context: Context) : PhoneExecutor {
             return startActivitySafe(
                 intent = fallbackIntent,
                 toolName = "open_app",
-                successMessage = "Opened $raw"
+                successMessage = "Launched $raw via system intent (foreground unverified)"
             )
         }
 
         return failure("open_app", "Could not find an installed app matching '$raw'.")
+    }
+
+    private suspend fun launchAndVerifyApp(
+        intent: Intent,
+        label: String,
+        expectedPackage: String
+    ): ToolExecutionResult {
+        val launched = startActivitySafe(
+            intent = intent,
+            toolName = "open_app",
+            successMessage = "Launched $label ($expectedPackage)",
+            artifacts = mapOf("appLabel" to label, "packageName" to expectedPackage)
+        )
+        if (!launched.success) return launched
+
+        val verifier = foregroundPackageVerifier
+            ?: return launched.copy(
+                output = "Launched $label ($expectedPackage) — foreground unverified (enable Accessibility to confirm).",
+                artifacts = launched.artifacts + ("foregroundVerified" to "false")
+            )
+
+        var observedPkg: String? = null
+        repeat(8) {
+            kotlinx.coroutines.delay(100L)
+            observedPkg = runCatching { verifier.invoke() }.getOrNull()
+            if (observedPkg == expectedPackage) {
+                return launched.copy(
+                    output = "Opened $label ($expectedPackage) — foreground verified.",
+                    artifacts = launched.artifacts + mapOf(
+                        "foregroundVerified" to "true",
+                        "foregroundPackage" to expectedPackage
+                    )
+                )
+            }
+        }
+
+        val detail = if (!observedPkg.isNullOrBlank()) {
+            "foreground is still '$observedPkg' (may still be loading or blocked by Android)"
+        } else {
+            "foreground unverified"
+        }
+        return launched.copy(
+            output = "Launched $label ($expectedPackage) — $detail.",
+            artifacts = launched.artifacts + mapOf(
+                "foregroundVerified" to "false",
+                "foregroundPackage" to observedPkg.orEmpty()
+            )
+        )
     }
 
     override suspend fun listInstalledApps(query: String?): List<Pair<String, String>> =

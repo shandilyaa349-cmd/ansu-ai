@@ -720,6 +720,7 @@ class FloatingAssistantService : Service(), OverlayController {
         state == AssistantState.SPEAKING -> "Speaking…"
         state == AssistantState.ACTING -> "Acting…"
         state == AssistantState.AWAITING_APPROVAL -> "Approval needed"
+        state == AssistantState.SUCCESS -> "Done"
         state == AssistantState.ERROR -> "Needs attention"
         else -> ""
     }

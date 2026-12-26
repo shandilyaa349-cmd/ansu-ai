@@ -78,6 +78,16 @@ interface PhoneExecutor {
     suspend fun openTermuxCommand(command: String): ToolExecutionResult
 }
 
+@Serializable
+enum class VoiceSessionState {
+    IDLE,
+    LISTENING,
+    PROCESSING,
+    SPEAKING,
+    STOPPED,
+    ERROR
+}
+
 interface VoiceController {
     val isListening: StateFlow<Boolean>
     val isSpeaking: StateFlow<Boolean>

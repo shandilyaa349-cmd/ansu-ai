@@ -53,12 +53,68 @@ object ScreenControllerHolder : ScreenController {
     private val _lastError = MutableStateFlow<String?>(null)
     val lastError: StateFlow<String?> = _lastError.asStateFlow()
 
+    private val _foregroundPackage = MutableStateFlow("")
+    val foregroundPackage: StateFlow<String> = _foregroundPackage.asStateFlow()
+
+    private val _lastEventTimestampMs = MutableStateFlow(0L)
+    val lastEventTimestampMs: StateFlow<Long> = _lastEventTimestampMs.asStateFlow()
+
+    private val _lastScreenshotError = MutableStateFlow<String?>(null)
+    val lastScreenshotError: StateFlow<String?> = _lastScreenshotError.asStateFlow()
+
     @Volatile
     var actionSpeed: Float = 1.0f
         private set
 
     fun setActionSpeed(speed: Float) {
         actionSpeed = speed.coerceIn(0.5f, 2.0f)
+    }
+
+    /** Returns true when no snapshot exists, it exceeds [maxAgeMs], or a newer UI event arrived after it. */
+    fun isSnapshotStale(maxAgeMs: Long = 4000L, nowMs: Long = System.currentTimeMillis()): Boolean {
+        val snap = _currentSnapshot.value ?: return true
+        if ((nowMs - snap.timestampMs) > maxAgeMs) return true
+        val lastEvt = _lastEventTimestampMs.value
+        return lastEvt > snap.timestampMs
+    }
+
+    internal fun onWindowEvent(eventPackage: String, eventType: Int, nowMs: Long = System.currentTimeMillis()) {
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            if (eventPackage.isNotBlank()) {
+                _foregroundPackage.value = eventPackage
+            }
+            _lastEventTimestampMs.value = nowMs
+        } else if (eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED) {
+            _lastEventTimestampMs.value = nowMs
+        }
+    }
+
+    internal fun setScreenshotError(message: String?) {
+        _lastScreenshotError.value = message
+    }
+
+    internal fun emitCursorFeedback(x: Float, y: Float, label: String = "") {
+        if (!com.ansu.ai.overlay.OverlayBridge.isOverlayVisible.value) return
+        val now = System.currentTimeMillis()
+        com.ansu.ai.overlay.OverlayBridge.showAnnotations(
+            listOf(
+                com.ansu.ai.core.model.OverlayAnnotation(
+                    id = "cur_$now",
+                    kind = com.ansu.ai.core.model.AnnotationKind.CURSOR,
+                    x = x,
+                    y = y,
+                    label = label.take(24),
+                    durationMs = 900L
+                ),
+                com.ansu.ai.core.model.OverlayAnnotation(
+                    id = "rip_$now",
+                    kind = com.ansu.ai.core.model.AnnotationKind.RIPPLE,
+                    x = x,
+                    y = y,
+                    durationMs = 700L
+                )
+            )
+        )
     }
 
     @Volatile
@@ -115,6 +171,7 @@ object ScreenControllerHolder : ScreenController {
         if (serviceInstance === service) {
             serviceInstance = null
             _isConnected.value = false
+            _foregroundPackage.value = ""
         }
     }
 
@@ -293,6 +350,7 @@ class AnsuAccessibilityService : AccessibilityService() {
             if (pkg.isNotBlank()) lastPackageName = pkg
             if (cls.isNotBlank()) lastActivityName = cls
         }
+        ScreenControllerHolder.onWindowEvent(pkg, event.eventType)
         ScreenControllerHolder.maybeEmitManualTakeover(
             eventPackage = pkg,
             selfPackage = packageName,
@@ -493,11 +551,22 @@ class AnsuAccessibilityService : AccessibilityService() {
                                     softwareBitmap?.recycle()
                                     hardwareBitmap?.recycle()
                                 }
+                                if (encoded != null) {
+                                    ScreenControllerHolder.setScreenshotError(null)
+                                }
                                 if (cont.isActive) cont.resume(encoded)
                             }
 
                             override fun onFailure(errorCode: Int) {
-                                Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode")
+                                val reason = when (errorCode) {
+                                    AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "No accessibility access for screenshot."
+                                    AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "Screenshot throttled by Android (too frequent)."
+                                    AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "Invalid display for screenshot."
+                                    AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "Android screenshot service error."
+                                    else -> "Screenshot blocked or unavailable (code=$errorCode; protected FLAG_SECURE windows cannot be captured)."
+                                }
+                                ScreenControllerHolder.setScreenshotError(reason)
+                                Log.w(TAG, "takeScreenshot failed with errorCode=$errorCode: $reason")
                                 if (cont.isActive) cont.resume(null)
                             }
                         }
@@ -515,14 +584,16 @@ class AnsuAccessibilityService : AccessibilityService() {
         return (baseMs / speed).toLong().coerceIn(80L, 1800L)
     }
 
-    internal suspend fun tapInternal(x: Float, y: Float): Boolean {
+    internal suspend fun tapInternal(x: Float, y: Float, label: String = ""): Boolean {
         val (cx, cy) = clampToScreen(x, y)
+        ScreenControllerHolder.emitCursorFeedback(cx, cy, label)
         val path = Path().apply { moveTo(cx, cy) }
         return dispatchPathGesture(path, durationMs = scaleDuration(100L))
     }
 
     internal suspend fun longPressInternal(x: Float, y: Float, durationMs: Long): Boolean {
         val (cx, cy) = clampToScreen(x, y)
+        ScreenControllerHolder.emitCursorFeedback(cx, cy, "Hold")
         val clampedDuration = scaleDuration(durationMs.coerceIn(300L, 1800L))
         val path = Path().apply { moveTo(cx, cy) }
         return dispatchPathGesture(path, durationMs = clampedDuration)
@@ -562,20 +633,33 @@ class AnsuAccessibilityService : AccessibilityService() {
 
     internal suspend fun clickNodeInternal(target: UiNodeInfo): Boolean {
         val root = obtainActiveRoot()
+        var currentPkg = ""
         if (root != null) {
             try {
+                currentPkg = root.packageName?.toString().orEmpty()
                 val matched = findMatchingLiveNode(root, target)
                 if (matched != null) {
                     val clicked = performClickUpTree(matched, root)
                     if (matched !== root) recycleQuietly(matched)
-                    if (clicked) return true
+                    if (clicked) {
+                        ScreenControllerHolder.emitCursorFeedback(target.centerX, target.centerY, target.text.ifBlank { target.contentDescription })
+                        return true
+                    }
                 }
             } finally {
                 recycleQuietly(root)
             }
         }
+        // Refuse blind coordinate fallback if the foreground app changed or snapshot is stale.
+        val pkgMismatch = target.packageName.isNotBlank() &&
+            currentPkg.isNotBlank() &&
+            currentPkg != target.packageName
+        if (pkgMismatch || ScreenControllerHolder.isSnapshotStale(maxAgeMs = 8000L)) {
+            Log.w(TAG, "Refusing stale fallback tap: targetPkg=${target.packageName}, currentPkg=$currentPkg")
+            return false
+        }
         return if (target.width > 0 && target.height > 0) {
-            tapInternal(target.centerX, target.centerY)
+            tapInternal(target.centerX, target.centerY, target.text.ifBlank { target.contentDescription })
         } else {
             false
         }

@@ -474,19 +474,67 @@ class AgentOrchestrator(
 
         val outcomes = mutableListOf<String>()
         var anyFailedOrBlocked = false
+        var currentPackage = activePackage
+        var previousTool: String? = null
 
-        for (call in route.toolCalls) {
+        for ((index, call) in route.toolCalls.withIndex()) {
             awaitIfPaused(requestId)
             if (!isActive(requestId)) return "" to false
-            val result = executeWithSafety(call, settings, activePackage, requestId)
-            if (result.success) {
-                if (result.output.isNotBlank()) outcomes.add(result.output)
+
+            val afterAppLaunch = previousTool == "open_app" || previousTool == "open_url"
+            val isUiFollowUp = call.toolName in UI_INTERACTION_TOOLS
+
+            // Retry transient UI misses immediately after launching an app (cold start rendering lag).
+            val maxAttempts = if (afterAppLaunch && call.toolName in RETRYABLE_AFTER_LAUNCH_TOOLS) 4 else 1
+            var result: ToolExecutionResult? = null
+            for (attempt in 1..maxAttempts) {
+                if (attempt > 1) {
+                    delay(appLaunchRetryDelayMs(settings.actionSpeed))
+                    awaitIfPaused(requestId)
+                    if (!isActive(requestId)) return "" to false
+                    runCatching { screenController?.captureSnapshot(includeScreenshot = false) }
+                }
+                val attemptResult = executeWithSafety(call, settings, currentPackage, requestId)
+                result = attemptResult
+                if (attemptResult.success) break
+                val errLower = attemptResult.error.orEmpty().lowercase()
+                val deniedOrOff = errLower.contains("denied") ||
+                    errLower.contains("not enabled") ||
+                    errLower.contains("not available") ||
+                    errLower.contains("blocked") ||
+                    errLower.contains("cancelled")
+                if (deniedOrOff) break
+            }
+
+            val finalResult = result ?: ToolExecutionResult(call.callId, call.toolName, false, error = "Action failed.")
+            if (finalResult.success) {
+                currentPackage = finalResult.artifacts["foregroundPackage"]
+                    ?.takeIf { it.isNotBlank() }
+                    ?: finalResult.artifacts["packageName"]?.takeIf { it.isNotBlank() }
+                    ?: currentPackage
+                if (finalResult.output.isNotBlank()) outcomes.add(finalResult.output)
             } else {
                 anyFailedOrBlocked = true
-                outcomes.add(result.error ?: "Action '${call.toolName}' did not run.")
+                outcomes.add(finalResult.error ?: "Action '${call.toolName}' did not run.")
+                // Stop dependent UI steps (e.g., don't type_text into the wrong screen if open_app/click_text failed).
+                val nextTool = route.toolCalls.getOrNull(index + 1)?.toolName
+                if (nextTool != null && nextTool in UI_INTERACTION_TOOLS) {
+                    break
+                }
             }
-            if (call.toolName in SCREEN_MUTATING_TOOLS && route.toolCalls.size > 1) {
-                delay(settleDelayMs(effectiveMode, settings.actionSpeed))
+
+            previousTool = call.toolName
+            val hasNext = index < route.toolCalls.lastIndex
+            if (hasNext) {
+                val nextTool = route.toolCalls[index + 1].toolName
+                val needsLaunchSettle = (call.toolName == "open_app" || call.toolName == "open_url") &&
+                    nextTool in UI_INTERACTION_TOOLS && nextTool != "click_first_video"
+                if (needsLaunchSettle) {
+                    delay(appLaunchSettleDelayMs(settings.actionSpeed))
+                    runCatching { screenController?.captureSnapshot(includeScreenshot = false) }
+                } else if (call.toolName in SCREEN_MUTATING_TOOLS || isUiFollowUp) {
+                    delay(settleDelayMs(effectiveMode, settings.actionSpeed))
+                }
             }
         }
 
@@ -1084,16 +1132,37 @@ class AgentOrchestrator(
             "press_home",
             "open_recents",
             "open_app",
+            "open_url",
+            "click_first_video",
             "browser_navigate",
             "browser_click",
             "browser_type",
             "browser_scroll"
         )
 
+        private val UI_INTERACTION_TOOLS = setOf(
+            "click_text",
+            "click_node",
+            "click_first_video",
+            "type_text",
+            "scroll_screen",
+            "swipe",
+            "tap",
+            "long_press",
+            "read_screen"
+        )
+
+        private val RETRYABLE_AFTER_LAUNCH_TOOLS = setOf(
+            "click_text",
+            "click_node",
+            "type_text"
+        )
+
         private val CORE_FAST_TOOLS = setOf(
             "read_screen",
             "click_text",
             "click_node",
+            "click_first_video",
             "tap",
             "type_text",
             "scroll_screen",
@@ -1127,7 +1196,7 @@ class AgentOrchestrator(
         )
 
         private val MULTI_STEP_CONNECTOR_REGEX = Regex(
-            """\b(?:and then|then|after that|and also|phir|uske baad)\b""",
+            """(?:;|(?:\b(?:and then|and also|after that|uske baad|then|phir|fir|aur|and)\b)|उसके\s+बाद|और|फिर)""",
             RegexOption.IGNORE_CASE
         )
 
@@ -1196,6 +1265,16 @@ class AgentOrchestrator(
                 ExecutionSpeedMode.BALANCED -> (260L / speed).toLong().coerceIn(120L, 900L)
                 ExecutionSpeedMode.DEEP, ExecutionSpeedMode.AUTO -> (450L / speed).toLong().coerceIn(150L, 1200L)
             }
+        }
+
+        internal fun appLaunchSettleDelayMs(actionSpeed: Float): Long {
+            val speed = actionSpeed.coerceIn(0.5f, 2.0f)
+            return (1200L / speed).toLong().coerceIn(600L, 2400L)
+        }
+
+        internal fun appLaunchRetryDelayMs(actionSpeed: Float): Long {
+            val speed = actionSpeed.coerceIn(0.5f, 2.0f)
+            return (650L / speed).toLong().coerceIn(350L, 1300L)
         }
 
         internal fun selectRelevantTools(

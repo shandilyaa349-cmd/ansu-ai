@@ -17,6 +17,7 @@ import com.ansu.ai.core.model.ResearchResult
 import com.ansu.ai.core.model.RiskLevel
 import com.ansu.ai.core.model.ScreenCaptureProvider
 import com.ansu.ai.core.model.ScreenController
+import com.ansu.ai.core.model.ScreenSnapshot
 import com.ansu.ai.core.model.ToolCallRequest
 import com.ansu.ai.core.model.ToolDefinition
 import com.ansu.ai.core.model.ToolExecutionResult
@@ -301,6 +302,47 @@ class ToolRegistry(
                         ok(call, "Typed text$suffix.")
                     } else {
                         fail(call, "Could not type into an editable field on screen.")
+                    }
+                }
+
+                "click_first_video" -> {
+                    val queryHint = args.str("query")?.trim().orEmpty()
+                    val maxWaitMs = args.intVal("max_wait_ms")?.toLong()?.coerceIn(500L, 10_000L) ?: 5400L
+                    val pollIntervalMs = 450L
+                    val deadline = System.currentTimeMillis() + maxWaitMs
+                    val queryTokens = queryHint.lowercase()
+                        .split(Regex("\\s+"))
+                        .filter { it.length >= 3 && it !in VIDEO_QUERY_STOP_WORDS }
+
+                    var selected: UiNodeInfo? = null
+                    while (true) {
+                        val snap = sc.captureSnapshot(includeScreenshot = false)
+                        if (snap != null && snap.nodes.isNotEmpty()) {
+                            lastSnapshotNodes = snap.nodes
+                            selected = findBestVideoResultNode(snap, queryTokens)
+                            if (selected != null) break
+                        }
+                        val remaining = deadline - System.currentTimeMillis()
+                        if (remaining <= 0L) break
+                        kotlinx.coroutines.delay(remaining.coerceAtMost(pollIntervalMs))
+                    }
+
+                    val target = selected
+                        ?: return fail(
+                            call,
+                            "Opened results, but could not find a playable video to tap yet. You can tap the video directly or try again once the page finishes loading."
+                        )
+                    val label = target.text.ifBlank { target.contentDescription }.take(60)
+                    showCursorAndRipple(target.centerX, target.centerY, label.ifBlank { "Play video" })
+                    val tapped = sc.tapNode(target.index) || sc.tapAt(target.centerX, target.centerY)
+                    if (tapped) {
+                        ok(
+                            call,
+                            "Playing '$label'.",
+                            artifacts = mapOf("title" to label)
+                        )
+                    } else {
+                        fail(call, "Found '$label' but failed to tap it.")
                     }
                 }
 
@@ -1205,6 +1247,15 @@ class ToolRegistry(
                 agentRole = AgentRole.SCREEN,
                 riskLevel = RiskLevel.MEDIUM,
                 parametersJsonSchema = schema()
+            ),
+            ToolDefinition(
+                name = "click_first_video",
+                description = "Wait for video/song search results (e.g., YouTube) to load and tap the first playable video result.",
+                agentRole = AgentRole.SCREEN,
+                riskLevel = RiskLevel.LOW,
+                parametersJsonSchema = schema(
+                    """"query":{"type":"string","description":"Optional search keywords to prefer matching titles."},"max_wait_ms":{"type":"integer","description":"Max milliseconds to wait for results to appear (default 5400)."}"""
+                )
             )
         )
 
@@ -1741,5 +1792,66 @@ class ToolRegistry(
                 )
             )
         )
+
+        internal val VIDEO_QUERY_STOP_WORDS = setOf(
+            "any", "some", "song", "songs", "music", "video", "videos", "play", "open",
+            "youtube", "the", "and", "for", "trending", "latest", "new", "koi", "bhi", "gaana", "gana"
+        )
+
+        private val VIDEO_CHROME_LABELS = setOf(
+            "youtube", "home", "shorts", "subscriptions", "library", "you", "history",
+            "search", "search youtube", "voice search", "clear", "back", "navigate up",
+            "more options", "more", "filter", "filters", "search filters", "all", "mixes",
+            "music", "live", "gaming", "news", "watched", "recently uploaded", "cast",
+            "notifications", "account", "sign in", "subscribe", "share", "download",
+            "like", "dislike", "comment", "comments", "menu", "action menu", "close"
+        )
+
+        internal fun findBestVideoResultNode(
+            snapshot: ScreenSnapshot,
+            queryTokens: List<String>
+        ): UiNodeInfo? {
+            val h = snapshot.height
+            val minTop = if (h > 0) (h * 0.13f).toInt() else 0
+            val maxTop = if (h > 0) (h * 0.87f).toInt() else Int.MAX_VALUE
+
+            val candidates = snapshot.nodes.mapNotNull { node ->
+                if (node.isEditable || node.isPassword || node.isSensitive) return@mapNotNull null
+                if (!node.isClickable && node.contentDescription.isBlank()) return@mapNotNull null
+                if (node.width in 1 until 180 || node.height in 1 until 36) return@mapNotNull null
+                if (node.top in 1 until minTop || node.top > maxTop) return@mapNotNull null
+
+                val text = node.text.trim()
+                val desc = node.contentDescription.trim()
+                val label = (if (desc.length > text.length) desc else text)
+                if (label.length < 6) return@mapNotNull null
+
+                val lower = label.lowercase()
+                if (lower in VIDEO_CHROME_LABELS) return@mapNotNull null
+                if (lower.startsWith("sponsored") || lower.startsWith("ad ") || lower.contains("install app")) {
+                    return@mapNotNull null
+                }
+
+                var score = 0
+                if (node.isClickable) score += 20
+                if (node.width >= 400) score += 15
+                if (node.height >= 120) score += 15
+                if (label.length >= 18) score += 15
+                if (lower.contains("minute") || lower.contains("second") || lower.contains("views") || lower.contains("ago") || lower.contains("play video")) {
+                    score += 30
+                }
+                val tokenHits = queryTokens.count { lower.contains(it) }
+                score += tokenHits * 25
+                // Require either query match, video metadata, or substantial clickable card size/title.
+                val looksPlayable = score >= 45 || (node.isClickable && label.length >= 14 && node.width >= 300)
+                if (!looksPlayable) return@mapNotNull null
+                Triple(node, score, node.top)
+            }
+
+            return candidates
+                .sortedWith(compareByDescending<Triple<UiNodeInfo, Int, Int>> { it.second }.thenBy { it.third })
+                .firstOrNull()
+                ?.first
+        }
     }
 }

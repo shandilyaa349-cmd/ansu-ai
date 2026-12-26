@@ -22,14 +22,17 @@ import com.ansu.ai.core.model.OverlayController
 import com.ansu.ai.core.model.PhoneExecutor
 import com.ansu.ai.core.model.ProviderType
 import com.ansu.ai.core.model.RiskLevel
+import com.ansu.ai.core.model.ScreenController
 import com.ansu.ai.core.model.ScreenSnapshot
 import com.ansu.ai.core.model.SettingsRepository
 import com.ansu.ai.core.model.StepStatus
 import com.ansu.ai.core.model.ToolCallRequest
 import com.ansu.ai.core.model.ToolDefinition
 import com.ansu.ai.core.model.ToolExecutionResult
+import com.ansu.ai.core.model.UiNodeInfo
 import com.ansu.ai.core.model.VoiceSessionState
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
@@ -43,6 +46,7 @@ import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -595,5 +599,148 @@ class CoreReliabilityTest {
         )
         assertEquals("com.google.android.youtube", ScreenControllerHolder.foregroundPackage.value)
         assertTrue(ScreenControllerHolder.isSnapshotStale(maxAgeMs = 4000L, nowMs = 12_500L))
+    }
+
+    @Test
+    fun findBestVideoResultNodeSkipsChromeAndAdsAndPicksFirstVideo() {
+        val chromeOnly = ScreenSnapshot(
+            packageName = "com.google.android.youtube",
+            width = 1080,
+            height = 2400,
+            nodes = listOf(
+                UiNodeInfo(index = 0, text = "YouTube", left = 40, top = 80, right = 300, bottom = 160, isClickable = true),
+                UiNodeInfo(index = 1, contentDescription = "Search YouTube", left = 800, top = 80, right = 920, bottom = 160, isClickable = true),
+                UiNodeInfo(index = 2, text = "Shorts", left = 220, top = 2200, right = 420, bottom = 2320, isClickable = true),
+                UiNodeInfo(index = 3, text = "Sponsored - Install Music App", left = 0, top = 400, right = 1080, bottom = 800, isClickable = true)
+            )
+        )
+        assertNull(ToolRegistry.findBestVideoResultNode(chromeOnly, listOf("arijit")))
+
+        val withResults = chromeOnly.copy(
+            nodes = chromeOnly.nodes + listOf(
+                UiNodeInfo(
+                    index = 4,
+                    contentDescription = "Kesariya Official Song - 4 minutes 28 seconds - 500M views - play video",
+                    left = 0,
+                    top = 860,
+                    right = 1080,
+                    bottom = 1480,
+                    isClickable = true
+                ),
+                UiNodeInfo(
+                    index = 5,
+                    contentDescription = "Other Track - 3 minutes 10 seconds - 2M views",
+                    left = 0,
+                    top = 1520,
+                    right = 1080,
+                    bottom = 2050,
+                    isClickable = true
+                )
+            )
+        )
+        val picked = ToolRegistry.findBestVideoResultNode(withResults, listOf("kesariya"))
+        assertEquals(4, picked?.index)
+    }
+
+    @Test
+    fun orchestratorRetriesUiClickAfterAppLaunchAndStopsDependentTypeOnPermanentFailure() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val scope = TestScope(dispatcher)
+        val settings = AiSettings(
+            provider = ProviderType.LOCAL_OFFLINE,
+            autonomyMode = AutonomyMode.AUTONOMOUS_SAFE,
+            speedMode = ExecutionSpeedMode.AUTO,
+            voiceEnabled = false
+        )
+        val memory = mockk<MemoryRepository>(relaxed = true)
+        coEvery { memory.searchMemories(any(), any()) } returns emptyList()
+        coEvery { memory.getRecentMessages(any(), any()) } returns emptyList()
+
+        val phone = mockk<PhoneExecutor>(relaxed = true)
+        coEvery { phone.openApp("instagram") } returns ToolExecutionResult(
+            callId = "open_ig",
+            toolName = "open_app",
+            success = true,
+            output = "Opened Instagram.",
+            artifacts = mapOf("packageName" to "com.instagram.android")
+        )
+
+        val sc = mockk<ScreenController>(relaxed = true)
+        every { sc.isConnected } returns MutableStateFlow(true)
+        every { sc.currentSnapshot } returns MutableStateFlow<ScreenSnapshot?>(null)
+        coEvery { sc.captureSnapshot(any()) } returns null
+        val calls = AtomicInteger(0)
+        // Return no nodes on first two attempts (cold start), then return Search on attempt 3!
+        coEvery { sc.findNodes("Search") } answers {
+            if (calls.incrementAndGet() >= 3) {
+                listOf(UiNodeInfo(index = 7, text = "Search", left = 100, top = 200, right = 400, bottom = 300, isClickable = true))
+            } else {
+                emptyList()
+            }
+        }
+        coEvery { sc.tapNode(7) } returns true
+        coEvery { sc.typeText("cats", any(), true) } returns true
+
+        val orchestrator = AgentOrchestrator(
+            settingsRepository = settingsRepo(settings),
+            memoryRepository = memory,
+            llmClient = mockk(relaxed = true),
+            toolRegistry = ToolRegistry(
+                screenController = sc,
+                phoneExecutor = phone,
+                browserController = mockk(relaxed = true),
+                codeStudioController = mockk(relaxed = true),
+                memoryRepository = memory,
+                overlayController = null
+            ),
+            safetyGuardian = SafetyGuardian(),
+            screenController = sc,
+            scope = scope
+        )
+
+        val events = mutableListOf<AgentEvent>()
+        val job = launch(dispatcher) { orchestrator.events.collect { events.add(it) } }
+        orchestrator.submitCommand("open instagram and search for cats")
+        testScheduler.advanceUntilIdle()
+        job.cancel()
+
+        assertTrue(
+            "Expected retry after app launch to succeed; state=${orchestrator.state.value} calls=${calls.get()} events=$events steps=${orchestrator.steps.value}",
+            events.any { it is AgentEvent.Completed }
+        )
+        assertTrue("Expected at least 3 findNodes attempts", calls.get() >= 3)
+        coVerify(exactly = 1) { sc.typeText("cats", any(), true) }
+
+        // Now verify dependent step type_text does NOT execute if click_text fails permanently.
+        val scFail = mockk<ScreenController>(relaxed = true)
+        every { scFail.isConnected } returns MutableStateFlow(true)
+        every { scFail.currentSnapshot } returns MutableStateFlow<ScreenSnapshot?>(null)
+        coEvery { scFail.captureSnapshot(any()) } returns null
+        coEvery { scFail.findNodes("Search") } returns emptyList()
+        val failOrchestrator = AgentOrchestrator(
+            settingsRepository = settingsRepo(settings),
+            memoryRepository = memory,
+            llmClient = mockk(relaxed = true),
+            toolRegistry = ToolRegistry(
+                screenController = scFail,
+                phoneExecutor = phone,
+                browserController = mockk(relaxed = true),
+                codeStudioController = mockk(relaxed = true),
+                memoryRepository = memory,
+                overlayController = null
+            ),
+            safetyGuardian = SafetyGuardian(),
+            screenController = scFail,
+            scope = scope
+        )
+        val failEvents = mutableListOf<AgentEvent>()
+        val failJob = launch(dispatcher) { failOrchestrator.events.collect { failEvents.add(it) } }
+        failOrchestrator.submitCommand("open instagram and search for cats")
+        testScheduler.advanceUntilIdle()
+        failJob.cancel()
+
+        assertTrue(failEvents.any { it is AgentEvent.ErrorEvent })
+        assertFalse(failEvents.any { it is AgentEvent.Completed })
+        coVerify(exactly = 0) { scFail.typeText(any(), any(), any()) }
     }
 }

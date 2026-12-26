@@ -241,11 +241,15 @@ class LocalCommandRouterTest {
         assertEquals("set_action_speed", explicit.toolCalls.single().toolName)
         assertEquals(1.8f, argsOf(explicit)["speed"]?.jsonPrimitive?.content?.toFloat())
 
-        // Multi-app workflow chaining
+        // Multi-app workflow chaining: YouTube uses direct search deep link; generic apps use open_app -> click_text -> type_text
         val ytSearch = router.route("open youtube and search for kotlin")
-        assertEquals(listOf("open_app", "click_text", "type_text"), ytSearch.toolCalls.map { it.toolName })
-        assertEquals("youtube", argsOf(ytSearch, 0)["app"]?.jsonPrimitive?.content)
-        assertEquals("kotlin", argsOf(ytSearch, 2)["text"]?.jsonPrimitive?.content)
+        assertEquals(listOf("open_url"), ytSearch.toolCalls.map { it.toolName })
+        assertEquals("https://www.youtube.com/results?search_query=kotlin", argsOf(ytSearch, 0)["url"]?.jsonPrimitive?.content)
+
+        val igSearch = router.route("open instagram and search for kotlin")
+        assertEquals(listOf("open_app", "click_text", "type_text"), igSearch.toolCalls.map { it.toolName })
+        assertEquals("instagram", argsOf(igSearch, 0)["app"]?.jsonPrimitive?.content)
+        assertEquals("kotlin", argsOf(igSearch, 2)["text"]?.jsonPrimitive?.content)
 
         val chromeNav = router.route("open chrome and go to example.com")
         assertEquals(listOf("open_app", "open_url"), chromeNav.toolCalls.map { it.toolName })
@@ -323,5 +327,48 @@ class LocalCommandRouterTest {
         assertFalse(argsOf(router.route("bada karo"))["minimized"]?.jsonPrimitive?.boolean == true)
         assertEquals(0.7f, argsOf(router.route("speed dheemi karo"))["speed"]?.jsonPrimitive?.content?.toFloat())
         assertEquals(1.5f, argsOf(router.route("speed tez karo"))["speed"]?.jsonPrimitive?.content?.toFloat())
+    }
+
+    @Test
+    fun routesMultiStepYouTubePlayAndGenericChains() {
+        // Exact user phrasing: "open youtube and on any songs"
+        val anySong = router.route("open youtube and on any songs")
+        assertTrue(anySong.matched)
+        assertEquals(listOf("open_url", "click_first_video"), anySong.toolCalls.map { it.toolName })
+        assertEquals(
+            "https://www.youtube.com/results?search_query=trending+songs",
+            argsOf(anySong, 0)["url"]?.jsonPrimitive?.content
+        )
+        assertEquals("trending songs", argsOf(anySong, 1)["query"]?.jsonPrimitive?.content)
+
+        // Specific song
+        val specific = router.route("open youtube and play arijit singh kesariya")
+        assertEquals(listOf("open_url", "click_first_video"), specific.toolCalls.map { it.toolName })
+        assertTrue(argsOf(specific, 0)["url"]?.jsonPrimitive?.content.orEmpty().contains("arijit+singh+kesariya"))
+
+        // Reverse phrasing
+        val playOnYt = router.route("play shape of you on youtube")
+        assertEquals(listOf("open_url", "click_first_video"), playOnYt.toolCalls.map { it.toolName })
+        assertTrue(argsOf(playOnYt, 0)["url"]?.jsonPrimitive?.content.orEmpty().contains("shape+of+you"))
+
+        // Hinglish & Hindi
+        val hiChain = router.route("youtube kholo aur koi bhi song bajao")
+        assertEquals(listOf("open_url", "click_first_video"), hiChain.toolCalls.map { it.toolName })
+        assertTrue(argsOf(hiChain, 0)["url"]?.jsonPrimitive?.content.orEmpty().contains("hindi+trending+songs"))
+
+        // Chrome direct search
+        val chromeSearch = router.route("open chrome and search for cricket news")
+        assertEquals(listOf("open_url"), chromeSearch.toolCalls.map { it.toolName })
+        assertEquals("https://www.google.com/search?q=cricket+news", argsOf(chromeSearch, 0)["url"]?.jsonPrimitive?.content)
+
+        // Generic recursive split when BOTH steps match locally
+        val multi = router.route("open settings and turn on flashlight")
+        assertTrue(multi.matched)
+        assertEquals(listOf("open_app", "set_flashlight"), multi.toolCalls.map { it.toolName })
+
+        // Critical regression: when step 2 is NOT matched locally, tryOpenApp MUST NOT swallow step 1!
+        val complex = router.route("open whatsapp and tell mom I will reach late")
+        assertFalse("Complex 2-step command must not be swallowed as open_app", complex.matched)
+        assertTrue("Expected empty toolCalls so LLM handles full task", complex.toolCalls.isEmpty())
     }
 }

@@ -200,6 +200,23 @@ class PhoneToolsExecutor(
             return failure("open_url", "Invalid URL '$normalized': ${t.message}")
         }
 
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        val isYouTubeHost = host == "youtube.com" ||
+            host.endsWith(".youtube.com") ||
+            host == "youtu.be"
+        if (isYouTubeHost) {
+            val ytIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                setPackage("com.google.android.youtube")
+            }
+            val ytResult = startActivitySafe(
+                intent = ytIntent,
+                toolName = "open_url",
+                successMessage = "Opened $normalized in YouTube",
+                artifacts = mapOf("url" to normalized, "packageName" to "com.google.android.youtube")
+            )
+            if (ytResult.success) return ytResult
+        }
+
         val intent = Intent(Intent.ACTION_VIEW, uri)
         return startActivitySafe(
             intent = intent,
@@ -614,6 +631,10 @@ class PhoneToolsExecutor(
     ): Pair<String, String>? {
         if (installed.isEmpty()) return null
         val queryTokens = query.split(Regex("""\s+""")).filter { it.isNotBlank() }
+        // Refuse to fuzzy-match multi-step sentences (e.g. "youtube and on any songs") as a single app name.
+        if (queryTokens.size >= 3 && queryTokens.any { it in MULTI_STEP_GUARD_TOKENS }) {
+            return null
+        }
 
         return installed
             .mapNotNull { entry ->
@@ -628,9 +649,10 @@ class PhoneToolsExecutor(
                     queryTokens.isNotEmpty() && queryTokens.all { labelLower.contains(it) } -> 50
                     else -> {
                         val overlap = queryTokens.count { token ->
-                            labelLower.contains(token) || pkgLower.contains(token)
+                            token.length >= 2 && (labelLower.contains(token) || pkgLower.contains(token))
                         }
-                        if (overlap > 0) overlap * 15 else 0
+                        val minRequired = if (queryTokens.size >= 3) (queryTokens.size + 1) / 2 else 1
+                        if (overlap >= minRequired && overlap > 0) overlap * 15 else 0
                     }
                 }
                 if (score > 0) entry to score else null
@@ -749,6 +771,12 @@ class PhoneToolsExecutor(
             "इंस्टाग्राम" to listOf("com.instagram.android"),
             "फ़ाइलें" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui"),
             "फाइलें" to listOf("com.google.android.apps.nbu.files", "com.android.documentsui")
+        )
+
+        private val MULTI_STEP_GUARD_TOKENS = setOf(
+            "and", "then", "after", "also", "aur", "phir", "fir", "baad",
+            "play", "search", "find", "scroll", "swipe", "tap", "click", "type",
+            "bajao", "chalao", "lagao", "dhoondo", "dhundho", "kholo", "bhejo"
         )
     }
 }

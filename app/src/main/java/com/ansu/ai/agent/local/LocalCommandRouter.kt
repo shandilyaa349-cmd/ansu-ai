@@ -25,7 +25,14 @@ data class LocalRouteResult(
  */
 class LocalCommandRouter {
 
-    fun route(rawInput: String, requestId: String = UUID.randomUUID().toString()): LocalRouteResult {
+    fun route(rawInput: String, requestId: String = UUID.randomUUID().toString()): LocalRouteResult =
+        routeInternal(rawInput, requestId, allowChainSplit = true)
+
+    private fun routeInternal(
+        rawInput: String,
+        requestId: String,
+        allowChainSplit: Boolean
+    ): LocalRouteResult {
         val text = rawInput.trim()
         if (text.isEmpty()) {
             return LocalRouteResult(
@@ -49,7 +56,7 @@ class LocalCommandRouter {
             ?: tryFiles(originalCleaned, cleaned, requestId)
             ?: tryMemory(originalCleaned, cleaned, requestId)
             ?: tryOverlay(cleaned, requestId)
-            ?: tryWorkflowChain(originalCleaned, cleaned, requestId)
+            ?: tryWorkflowChain(originalCleaned, cleaned, requestId, allowChainSplit)
             ?: tryBuildApp(originalCleaned, cleaned, requestId)
             ?: tryResearch(originalCleaned, cleaned, requestId)
             ?: tryBrowser(originalCleaned, cleaned, requestId)
@@ -59,8 +66,8 @@ class LocalCommandRouter {
             ?: tryOpenApp(originalCleaned, cleaned, requestId)
             ?: LocalRouteResult(
                 toolCalls = emptyList(),
-                spokenReply = "I'm in offline mode and not sure how to do that yet. Try \"open YouTube\", \"youtube kholo\", \"document banao Report\", \"research Kotlin\", or add a free Gemini, Groq, or OpenRouter key in Settings.",
-                directAnswer = "I'm currently running offline and couldn't match \"$text\" to a local action.\n\nTry (English / Hinglish / हिन्दी):\n• \"Open YouTube\" / \"youtube kholo\" / \"यूट्यूब खोलो\"\n• \"Turn on flashlight\" / \"torch jalao\" / \"टॉर्च जलाओ\"\n• \"Research Kotlin\" / \"research karo AI\" / \"खोजो weather\"\n• \"Create document Notes\" / \"excel banao Budget\" / \"ppt banao Pitch\"\n• \"Build a calculator app\" / \"calculator app banao\"\n• \"Remember that I like dark mode\" / \"yaad rakho dark mode\"",
+                spokenReply = "I'm in offline mode and not sure how to do that yet. Try \"open YouTube\", \"open YouTube and play a song\", \"youtube kholo\", \"document banao Report\", or add a free Gemini, Groq, or OpenRouter key in Settings.",
+                directAnswer = "I'm currently running offline and couldn't match \"$text\" to a local action.\n\nTry (English / Hinglish / हिन्दी):\n• \"Open YouTube and play a song\" / \"youtube kholo aur gaana bajao\"\n• \"Open Chrome and search cricket news\"\n• \"Turn on flashlight\" / \"torch jalao\" / \"टॉर्च जलाओ\"\n• \"Research Kotlin\" / \"research karo AI\" / \"खोजो weather\"\n• \"Create document Notes\" / \"excel banao Budget\" / \"ppt banao Pitch\"\n• \"Build a calculator app\" / \"calculator app banao\"\n• \"Remember that I like dark mode\" / \"yaad rakho dark mode\"",
                 matched = false
             )
     }
@@ -553,10 +560,19 @@ class LocalCommandRouter {
         return null
     }
 
-    private fun tryWorkflowChain(original: String, lower: String, requestId: String): LocalRouteResult? {
+    private fun tryWorkflowChain(
+        original: String,
+        lower: String,
+        requestId: String,
+        allowChainSplit: Boolean
+    ): LocalRouteResult? {
+        // 0. YouTube play / start / "on any songs" chains (EN / Hinglish / Hindi)
+        val youtubePlayResult = tryYouTubePlayChain(original, lower, requestId)
+        if (youtubePlayResult != null) return youtubePlayResult
+
         // 1. "open browser and search for <q>"
         val browserSearchChain = Regex(
-            "^(?:open|launch)\\s+(?:the\\s+)?browser\\s+and\\s+(?:search(?:\\s+for)?|google|look\\s+up)\\s+(.+)$",
+            "^(?:open|launch)\\s+(?:the\\s+)?browser\\s+(?:and|then|and\\s+then|aur)\\s+(?:search(?:\\s+for)?|google|look\\s+up)\\s+(.+)$",
             RegexOption.IGNORE_CASE
         ).find(original)
         if (browserSearchChain != null) {
@@ -570,7 +586,7 @@ class LocalCommandRouter {
 
         // 2. "open chrome and go to <url>"
         val appNavChain = Regex(
-            "^(?:open|launch)\\s+(chrome|firefox|brave|edge|browser)\\s+and\\s+(?:go\\s+to|navigate\\s+to|open|visit)\\s+(\\S+)$",
+            "^(?:open|launch)\\s+(chrome|firefox|brave|edge|browser)\\s+(?:and|then|and\\s+then|aur)\\s+(?:go\\s+to|navigate\\s+to|open|visit)\\s+(\\S+)$",
             RegexOption.IGNORE_CASE
         ).find(original)
         if (appNavChain != null) {
@@ -594,34 +610,70 @@ class LocalCommandRouter {
             }
         }
 
-        // 3. "open youtube and search for <q>" (or any app + search)
+        // 3. "open <app> and search for <q>" (uses direct deep-link URLs when reliable)
         val appSearchChain = Regex(
-            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+(?:search(?:\\s+for)?|find)\\s+(.+)$",
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+(?:and|then|and\\s+then|aur)\\s+(?:search(?:\\s+for)?|find|look\\s+up)\\s+(.+)$",
             RegexOption.IGNORE_CASE
         ).find(original)
         if (appSearchChain != null) {
             val app = appSearchChain.groupValues[1].trim()
-            val query = appSearchChain.groupValues[2].trim()
-            return LocalRouteResult(
-                toolCalls = listOf(
-                    call(requestId, "open_app", buildJsonObject { put("app", app) }),
-                    call(requestId, "click_text", buildJsonObject { put("text", "Search") }),
-                    call(
-                        requestId,
-                        "type_text",
-                        buildJsonObject {
-                            put("text", query)
-                            put("submit", true)
-                        }
-                    )
-                ),
-                spokenReply = "Opening $app and searching for $query."
-            )
+            val appLower = app.lowercase(Locale.ROOT)
+            val query = appSearchChain.groupValues[2].trim().trimEnd('.', '।')
+            val encoded = encodeQuery(query)
+            return when (appLower) {
+                "youtube", "yt", "यूट्यूब" -> LocalRouteResult(
+                    toolCalls = listOf(
+                        call(requestId, "open_url", buildJsonObject {
+                            put("url", "https://www.youtube.com/results?search_query=$encoded")
+                        })
+                    ),
+                    spokenReply = "Opening YouTube and searching for $query."
+                )
+                "chrome", "firefox", "brave", "edge", "google" -> LocalRouteResult(
+                    toolCalls = listOf(
+                        call(requestId, "open_url", buildJsonObject {
+                            put("url", "https://www.google.com/search?q=$encoded")
+                        })
+                    ),
+                    spokenReply = "Opening $app and searching for $query."
+                )
+                "maps", "google maps" -> LocalRouteResult(
+                    toolCalls = listOf(
+                        call(requestId, "open_url", buildJsonObject {
+                            put("url", "https://www.google.com/maps/search/?api=1&query=$encoded")
+                        })
+                    ),
+                    spokenReply = "Searching Maps for $query."
+                )
+                "play store" -> LocalRouteResult(
+                    toolCalls = listOf(
+                        call(requestId, "open_url", buildJsonObject {
+                            put("url", "https://play.google.com/store/search?q=$encoded&c=apps")
+                        })
+                    ),
+                    spokenReply = "Searching Play Store for $query."
+                )
+                else -> LocalRouteResult(
+                    toolCalls = listOf(
+                        call(requestId, "open_app", buildJsonObject { put("app", app) }),
+                        call(requestId, "click_text", buildJsonObject { put("text", "Search") }),
+                        call(
+                            requestId,
+                            "type_text",
+                            buildJsonObject {
+                                put("text", query)
+                                put("submit", true)
+                            }
+                        )
+                    ),
+                    spokenReply = "Opening $app and searching for $query."
+                )
+            }
         }
 
         // 4. "open <app> and scroll down/up/left/right"
         val appScrollChain = Regex(
-            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+scroll\\s+(down|up|left|right)$",
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+(?:and|then|and\\s+then|aur)\\s+scroll\\s+(down|up|left|right)$",
             RegexOption.IGNORE_CASE
         ).find(original)
         if (appScrollChain != null) {
@@ -638,7 +690,7 @@ class LocalCommandRouter {
 
         // 5. "open <app> and tap/click <target>"
         val appTapChain = Regex(
-            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+(?:tap|click)(?:\\s+on)?\\s+(.+)$",
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+(?:and|then|and\\s+then|aur)\\s+(?:tap|click)(?:\\s+on)?\\s+(.+)$",
             RegexOption.IGNORE_CASE
         ).find(original)
         if (appTapChain != null) {
@@ -655,7 +707,7 @@ class LocalCommandRouter {
 
         // 6. "open <app> and read screen"
         val appReadChain = Regex(
-            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+and\\s+(?:read|inspect|describe)\\s+(?:the\\s+|my\\s+)?screen$",
+            "^(?:open|launch)\\s+([a-z0-9 ]+?)\\s+(?:and|then|and\\s+then|aur)\\s+(?:read|inspect|describe)\\s+(?:the\\s+|my\\s+)?screen$",
             RegexOption.IGNORE_CASE
         ).find(original)
         if (appReadChain != null) {
@@ -676,8 +728,109 @@ class LocalCommandRouter {
             if (built != null) return built
         }
 
+        // 8. Generic recursive decomposition for compound commands (EN/Hinglish/Hindi).
+        // Only succeeds when EVERY clause maps to concrete local toolCalls; otherwise returns null
+        // so cloud LLM agents handle the full multi-step intent instead of silently running only step 1.
+        if (allowChainSplit && MULTI_STEP_SPLIT_REGEX.containsMatchIn(original)) {
+            val parts = original.split(MULTI_STEP_SPLIT_REGEX)
+                .map { it.trim().trimEnd('.', ',', ';', '।') }
+                .filter { it.isNotEmpty() }
+            if (parts.size in 2..4) {
+                val combinedCalls = mutableListOf<ToolCallRequest>()
+                val replies = mutableListOf<String>()
+                var suggestedTab: MainTab? = null
+                var allMatched = true
+                for (part in parts) {
+                    val sub = routeInternal(part, requestId, allowChainSplit = false)
+                    if (!sub.matched || sub.toolCalls.isEmpty()) {
+                        allMatched = false
+                        break
+                    }
+                    combinedCalls.addAll(sub.toolCalls)
+                    replies.add(sub.spokenReply.trimEnd('.', '।'))
+                    if (suggestedTab == null && sub.suggestedTab != null) {
+                        suggestedTab = sub.suggestedTab
+                    }
+                }
+                if (allMatched && combinedCalls.size >= 2) {
+                    return LocalRouteResult(
+                        toolCalls = combinedCalls,
+                        spokenReply = replies.joinToString(". then ").replace(". then ", ", then ") + ".",
+                        suggestedTab = suggestedTab
+                    )
+                }
+            }
+        }
+
         return null
     }
+
+    private fun tryYouTubePlayChain(
+        original: String,
+        lower: String,
+        requestId: String
+    ): LocalRouteResult? {
+        val enOpenPlay = Regex(
+            "^(?:open|launch)\\s+(?:the\\s+)?(?:youtube|yt|youtube\\s+app)\\s+(?:and|then|and\\s+then|after\\s+that|aur|phir|fir)\\s+(?:play|put\\s+on|turn\\s+on|on|start|run|listen\\s+to|chalao|bajao|lagao|laga\\s+do)\\s+(.+)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        val enPlayOnYt = Regex(
+            "^(?:play|put\\s+on|turn\\s+on|start)\\s+(.+?)\\s+(?:on|in)\\s+(?:youtube|yt)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        val hiOpenPlay = Regex(
+            "^(?:youtube|yt|यूट्यूब)\\s+(?:kholo|khol\\s+do|open\\s+karo|खोलो)\\s+(?:aur|phir|fir|and|और|फिर)\\s+(.+?)(?:\\s+(?:play\\s+karo|play|on\\s+karo|on|chalao|chala\\s+do|bajao|baja\\s+do|lagao|laga\\s+do|चलाओ|बजाओ|लगाओ|लगा\\s+दो))?$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+        val hiOnYt = Regex(
+            "^(?:youtube|yt|यूट्यूब)\\s+(?:par|pe|mein|पर|में)\\s+(.+?)\\s+(?:play\\s+karo|chalao|chala\\s+do|bajao|baja\\s+do|lagao|laga\\s+do|चलाओ|बजाओ|लगाओ|लगा\\s+दो)$",
+            RegexOption.IGNORE_CASE
+        ).find(original)
+
+        val match = enOpenPlay ?: enPlayOnYt ?: hiOpenPlay ?: hiOnYt ?: return null
+        val rawSong = match.groupValues[1].trim().trimEnd('.', '।', '!', '?')
+        if (rawSong.isEmpty()) return null
+
+        val isHindi = hiOpenPlay != null || hiOnYt != null || containsDevanagari(original)
+        val normalizedQuery = normalizeSongQuery(rawSong, isHindi)
+        val encoded = encodeQuery(normalizedQuery)
+        val ytSearchUrl = "https://www.youtube.com/results?search_query=$encoded"
+
+        return LocalRouteResult(
+            toolCalls = listOf(
+                call(requestId, "open_url", buildJsonObject { put("url", ytSearchUrl) }),
+                call(requestId, "click_first_video", buildJsonObject {
+                    put("query", normalizedQuery)
+                    put("max_wait_ms", 5400)
+                })
+            ),
+            spokenReply = when {
+                containsDevanagari(original) -> "यूट्यूब पर $normalizedQuery खोलकर चला रहा हूँ।"
+                isHindi -> "YouTube par $normalizedQuery kholkar chala raha hoon."
+                else -> "Opening YouTube and playing $normalizedQuery."
+            }
+        )
+    }
+
+    private fun normalizeSongQuery(raw: String, preferHindi: Boolean): String {
+        val cleaned = raw.lowercase(Locale.ROOT)
+            .replace(Regex("^(?:play|on|start|put\\s+on|koi\\s+bhi|koi|any|some|a|an|the)\\s+"), "")
+            .replace(Regex("\\s+(?:on\\s+youtube|in\\s+youtube|please|bhai|yaar|now)$"), "")
+            .trim()
+        val genericOnly = cleaned in setOf(
+            "", "song", "songs", "music", "gaana", "gana", "gane", "gaane", "track", "tracks", "video", "videos"
+        )
+        return if (genericOnly) {
+            if (preferHindi) "hindi trending songs" else "trending songs"
+        } else {
+            raw.replace(Regex("^(?:play|on|start|put\\s+on|any|some|koi\\s+bhi|koi)\\s+", RegexOption.IGNORE_CASE), "")
+                .trim()
+                .ifBlank { if (preferHindi) "hindi trending songs" else "trending songs" }
+        }
+    }
+
+    private fun encodeQuery(query: String): String =
+        java.net.URLEncoder.encode(query.trim(), Charsets.UTF_8.name())
 
     private fun colorNameToHex(name: String): String? = when (name.lowercase(Locale.ROOT)) {
         "green" -> "#10B981"
@@ -1139,7 +1292,8 @@ class LocalCommandRouter {
         if (targetLower in NON_APP_OPEN_TARGETS ||
             targetLower.startsWith("my task") ||
             targetLower.startsWith("a task") ||
-            targetLower.startsWith("the task")
+            targetLower.startsWith("the task") ||
+            MULTI_STEP_SPLIT_REGEX.containsMatchIn(target)
         ) {
             return null
         }
@@ -1212,6 +1366,11 @@ class LocalCommandRouter {
     )
 
     companion object {
+        private val MULTI_STEP_SPLIT_REGEX = Regex(
+            """\s*(?:;|,\s*(?:and\s+then|then|after\s+that|aur|phir|fir|and)\b|\b(?:and\s+then|and\s+also|after\s+that|uske\s+baad|then|phir|fir|aur|and)\b|उसके\s+बाद|और|फिर)\s*""",
+            RegexOption.IGNORE_CASE
+        )
+
         private val NON_APP_OPEN_TARGETS = setOf(
             "task",
             "tasks",

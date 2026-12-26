@@ -45,7 +45,7 @@ class ToolRegistryTest {
         val registry = ToolRegistry()
         val defs = registry.allDefinitions()
 
-        assertEquals("Expected 68 registered tools", 68, defs.size)
+        assertEquals("Expected 69 registered tools", 69, defs.size)
 
         val names = defs.map { it.name }
         assertEquals("Tool names must be unique", names.size, names.toSet().size)
